@@ -1,0 +1,9 @@
+-- AnTT proof module for the ASCII Eye Live Wallpaper Rattle crate.
+-- Compatible with Bazel full-verification builds against @rattle//library/std.
+
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Rattle.core.specs.Lemmas.Auto use auto
+
+pub ruleset default_tactic = (auto)

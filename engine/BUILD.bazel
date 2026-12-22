@@ -1,0 +1,8 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "ascii_eye_rattle",
+    o3 = True,
+    proved = False,
+    deps = [],
+)

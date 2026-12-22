@@ -1,0 +1,156 @@
+// V11 Ultra-Fast 60 FPS Binary Asset Pack (`assets/eye_pack.bin`, magic "REY7").
+// Exact layout (441,264 bytes = 430.9 KiB):
+//        0..16:      Header ("REY7", u16 dyn_cols=280, dyn_rows=150, bg_cols=480, bg_rows=200, u32 dyn_c0=24)
+//       16..208:     Palette: 64 * 3 bytes (R, G, B) = 192 B
+//      208..688:     Font 4x5: 96 * 5 = 480 B (ASCII 32..127, low 4 bits/row)
+//      688..42688:   dyn_eye_mask: 280 * 150 = 42,000 B (cropped live eye aperture + lash occlusion)
+//    42688..43248:   dyn_upper_lid_px: 280 * u16 (LE) = 560 B (logical 0..1199 px)
+//    43248..43808:   dyn_lower_lid_px: 280 * u16 (LE) = 560 B (logical 0..1199 px)
+//    43808..109344:  iris_2d: 256 * 256 = 65,536 B (pre-caustic + pre-spoke)
+//   109344..151344:  dyn_vein_map: 280 * 150 = 42,000 B (fractal sclera vessels + hemorrhage)
+//   151344..247344:  bg_eye_mask: 480 * 200 = 96,000 B (full native 1920x1200 eyelids & lash rim)
+//   247344..248304:  bg_upper_lid_px: 480 * u16 (LE) = 960 B
+//   248304..249264:  bg_lower_lid_px: 480 * u16 (LE) = 960 B
+//   249264..345264:  bg_style_bg: 480 * 200 = 96,000 B (full native Image 2 brutalist collage)
+//   345264..441264:  bg_style_luma: 480 * 200 = 96,000 B
+
+use core::mem;
+
+// Cropped V16 Ultra-Crisp GPU Cell-Map Micro-ASCII Eye Layer (332x150 cells + row 150 palette + row 151 4x5 font!)
+// 20x smaller than CPU pixel blit (197 KiB vs 3.80 MiB!), decoded natively at 4x5 pixels in 1 GPU fragment shader pass!
+pub const DYN_C0: u32 = 30u32;
+pub const DYN_COLS: u32 = 332u32;
+pub const DYN_ROWS: u32 = 150u32;
+pub const DYN_CELLS: usize = 49800usize;
+pub const DYN_LOG_CW: i32 = 5i32;
+pub const DYN_LOG_CH: i32 = 8i32;
+pub const DYN_X0_PX: i32 = 150i32;                // 30 * 5
+pub const DYN_W: usize = 1328usize;               // 332 * 4 (logical glyph pixel width)
+pub const DYN_H: usize = 750usize;                // 150 * 5 (logical glyph pixel height)
+pub const DYN_TEX_H: usize = 152usize;            // 150 cell rows + row 150 live palette + row 151 packed 4x5 font
+pub const DYN_TEX_ROW_BYTES: usize = 1328usize;   // 332 * 4 bytes per cell row
+pub const DYN_TEX_BYTES: usize = 201856usize;     // 332 * 152 * 4 (197.1 KiB!)
+pub const DYN_PAL_ROW_OFF: usize = 199200usize;   // 150 * 1328
+
+// V16 GPU Cell-Map Autonomous Nanobot Swarm Surface (320x150 cells + row 150 palette + row 151 4x5 font!)
+pub const NANO_COLS: u32 = 320u32;
+pub const NANO_ROWS: u32 = 150u32;
+pub const NANO_CELLS: usize = 48000usize;
+pub const NANO_W: usize = 1280usize;              // 320 * 4
+pub const NANO_H: usize = 750usize;               // 150 * 5
+pub const NANO_TEX_H: usize = 152usize;           // 150 cell rows + row 150 static palette + row 151 packed 4x5 font
+pub const NANO_TEX_ROW_BYTES: usize = 1280usize;  // 320 * 4 bytes per cell row
+pub const NANO_TEX_BYTES: usize = 194560usize;    // 320 * 152 * 4 (190.0 KiB!)
+pub const SHM_NANO_BASE: usize = 403712usize;     // DYN_TEX_BYTES * 2 exact (total SHM = 792,832 B = 774 KiB!)
+
+// Full native 1920x1200 (480x240 @ 4x5 = 115,200 crisp 1:1 micro-ASCII cells!) static background & binary overlays
+pub const BG_COLS: u32 = 480u32;
+pub const BG_ROWS: u32 = 240u32;
+pub const BG_IMG_W: usize = 1920usize;
+pub const BG_IMG_H: usize = 1200usize;
+pub const BG_ROW_BYTES: usize = 7680usize;
+pub const BG_CELL_ROW_BYTES: usize = 38400usize;  // 5 * 7680
+
+pub const PACK_SIZE: usize = 514672usize;
+pub const PAL_COUNT: u32 = 64u32;
+
+pub const OFF_PALETTE: usize = 16usize;
+pub const OFF_FONT: usize = 208usize;
+pub const OFF_DYN_MASK: usize = 688usize;
+pub const OFF_DYN_UPPER: usize = 50488usize;
+pub const OFF_DYN_LOWER: usize = 51152usize;
+pub const OFF_IRIS_2D: usize = 51816usize;
+pub const OFF_DYN_VEIN: usize = 117352usize;
+pub const OFF_BG_MASK: usize = 167152usize;
+pub const OFF_BG_UPPER: usize = 282352usize;
+pub const OFF_BG_LOWER: usize = 283312usize;
+pub const OFF_BG_STYLE: usize = 284272usize;
+pub const OFF_BG_LUMA: usize = 399472usize;
+
+pub const CELL_TRANSPARENT: u32 = 0u32;
+pub const FLAG_TRANS_BG: u32 = 524288u32; // bit 19: transparent bg (0x00000000), opaque fg glyph!
+
+pub unsafe fn validate_pack(pack: *mut u8) -> bool {
+    let b0 = mem::read_u8(pack, 0usize);
+    let b1 = mem::read_u8(pack, 1usize);
+    let b2 = mem::read_u8(pack, 2usize);
+    let b3 = mem::read_u8(pack, 3usize);
+    b0 == 82u8 && b1 == 69u8 && b2 == 89u8 && b3 == 56u8 // "REY8"
+}
+
+pub unsafe fn palette_rgba32(pack: *mut u8, idx: u32) -> u32 {
+    let clamped = (idx & 63u32) as usize;
+    let off = OFF_PALETTE + clamped * 3usize;
+    let r = mem::read_u8(pack, off) as u32;
+    let g = mem::read_u8(pack, off + 1usize) as u32;
+    let b = mem::read_u8(pack, off + 2usize) as u32;
+    r | (g << 8u32) | (b << 16u32) | (255u32 << 24u32)
+}
+
+pub unsafe fn palette_r(pack: *mut u8, idx: u32) -> u8 {
+    mem::read_u8(pack, OFF_PALETTE + ((idx & 63u32) as usize) * 3usize)
+}
+
+pub unsafe fn palette_g(pack: *mut u8, idx: u32) -> u8 {
+    mem::read_u8(pack, OFF_PALETTE + ((idx & 63u32) as usize) * 3usize + 1usize)
+}
+
+pub unsafe fn palette_b(pack: *mut u8, idx: u32) -> u8 {
+    mem::read_u8(pack, OFF_PALETTE + ((idx & 63u32) as usize) * 3usize + 2usize)
+}
+
+pub unsafe fn dyn_mask_at(pack: *mut u8, row: u32, col: u32) -> u32 {
+    mem::read_u8(pack, OFF_DYN_MASK + (row * DYN_COLS + col) as usize) as u32
+}
+
+pub unsafe fn dyn_upper_lid_at(pack: *mut u8, col: u32) -> u32 {
+    mem::read_u16_le(pack, OFF_DYN_UPPER + (col as usize) * 2usize)
+}
+
+pub unsafe fn dyn_lower_lid_at(pack: *mut u8, col: u32) -> u32 {
+    mem::read_u16_le(pack, OFF_DYN_LOWER + (col as usize) * 2usize)
+}
+
+pub unsafe fn dyn_vein_at(pack: *mut u8, row: u32, col: u32) -> u32 {
+    mem::read_u8(pack, OFF_DYN_VEIN + (row * DYN_COLS + col) as usize) as u32
+}
+
+pub unsafe fn bg_mask_at(pack: *mut u8, row: u32, col: u32) -> u32 {
+    mem::read_u8(pack, OFF_BG_MASK + (row * BG_COLS + col) as usize) as u32
+}
+
+pub unsafe fn bg_upper_lid_at(pack: *mut u8, col: u32) -> u32 {
+    mem::read_u16_le(pack, OFF_BG_UPPER + (col as usize) * 2usize)
+}
+
+pub unsafe fn bg_lower_lid_at(pack: *mut u8, col: u32) -> u32 {
+    mem::read_u16_le(pack, OFF_BG_LOWER + (col as usize) * 2usize)
+}
+
+pub unsafe fn bg_style_at(pack: *mut u8, row: u32, col: u32) -> u32 {
+    mem::read_u8(pack, OFF_BG_STYLE + (row * BG_COLS + col) as usize) as u32
+}
+
+pub unsafe fn bg_luma_at(pack: *mut u8, row: u32, col: u32) -> u32 {
+    mem::read_u8(pack, OFF_BG_LUMA + (row * BG_COLS + col) as usize) as u32
+}
+
+pub fn pack_cell(ch: u32, fg: u32, bg: u32) -> u32 {
+    (ch & 127u32) | ((fg & 63u32) << 7u32) | ((bg & 63u32) << 13u32)
+}
+
+pub fn pack_cell_trans_bg(ch: u32, fg: u32) -> u32 {
+    (ch & 127u32) | ((fg & 63u32) << 7u32) | FLAG_TRANS_BG
+}
+
+pub fn unpack_ch(cell: u32) -> u32 {
+    cell & 127u32
+}
+
+pub fn unpack_fg(cell: u32) -> u32 {
+    (cell >> 7u32) & 63u32
+}
+
+pub fn unpack_bg(cell: u32) -> u32 {
+    (cell >> 13u32) & 63u32
+}

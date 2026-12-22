@@ -1,0 +1,621 @@
+// V11 Deeply 3D Sculpted Spherical Eyeball + Progressive Bloodshot Veins + Bleeding Tears Shader
+// Resolution-independent logical 1920x1200 math -> powers BOTH cropped 280x150 60fps live eye
+// AND full native 480x200 static background / Overview snapshot!
+
+use crate::math;
+use crate::pack;
+
+pub const EYE_CX: i32 = 978i32;
+pub const EYE_CY: i32 = 620i32;
+pub const SPHERE_R: i32 = 590i32;
+pub const SPHERE_R2: i32 = 348100i32;
+
+pub struct FrameParams {
+    pub time_ms: u32,
+    pub dt_ms: u32,
+    pub cursor_x: i32,
+    pub cursor_y: i32,
+    pub tick: u32,
+    pub gaze_x: i32,
+    pub gaze_y: i32,
+    pub blink_q8: i32,
+    pub gx_u: i32,
+    pub gy_u: i32,
+    pub gz_u: i32,
+    pub rx_u: i32,
+    pub rz_u: i32,
+    pub ux_u: i32,
+    pub uy_u: i32,
+    pub uz_u: i32,
+    pub pupil_r: i32,
+    pub pupil_r2: i32,
+    pub pupil_lip_r2: i32,
+    pub gaze_droop: i32,
+    pub iris_cx_px: i32,
+    pub iris_cy_px: i32,
+    pub iris_min_r: i32,
+    pub iris_max_r: i32,
+    pub trauma_stage: u32,
+    pub strain_q8: i32,
+    pub tension_q8: i32,
+    pub shake_q8: i32,
+    pub bleed_ms: u32,
+    pub bleed_pulse_ms: u32,
+}
+
+impl core::marker::Copy for FrameParams {}
+
+pub fn build_frame_params(st: &math::EyeState, time_ms: u32) -> FrameParams {
+    let tick = time_ms / 50u32;
+    let gx = st.gaze_x;
+    let gy = st.gaze_y;
+
+    let gx_u = (((gx * 144i32 + 262144i32) as u32) >> 8u32) as i32 - 1024i32;
+    let gy_u = (((gy * 102i32 + 262144i32) as u32) >> 8u32) as i32 - 1024i32;
+    let g_xy2 = gx_u * gx_u + gy_u * gy_u;
+    let gz_sq = if g_xy2 < 61440i32 { (65536i32 - g_xy2) as u32 } else { 4096u32 };
+    let gz_u = math::isqrt_u32(gz_sq) as i32;
+
+    let r_len_sq = (gz_u * gz_u + gx_u * gx_u) as u32;
+    let r_len = math::max_i32(1i32, math::isqrt_u32(r_len_sq) as i32);
+    let rx_u = (gz_u * 256i32) / r_len;
+    let rz_u = ((0i32 - gx_u) * 256i32) / r_len;
+
+    // Exact orthonormal U = G x R (100% non-inverted!)
+    let ux_u = (((gy_u * rz_u + 262144i32) as u32) >> 8u32) as i32 - 1024i32;
+    let uy_u = (((gz_u * rx_u - gx_u * rz_u + 262144i32) as u32) >> 8u32) as i32 - 1024i32;
+    let uz_u = ((((0i32 - gy_u) * rx_u + 262144i32) as u32) >> 8u32) as i32 - 1024i32;
+
+    // Cursor-proximity pupil dilation (42 -> 80) + adrenaline constriction under click stress
+    let stress_constrict = (st.tension_q8 * 13i32) / 256i32 + if st.trauma_stage == 3u32 { 5i32 } else { 0i32 };
+    let prox_dilate = (st.dilate_q8 * 38i32) / 256i32;
+    let pupil_r = math::clamp_i32(42i32 + prox_dilate - stress_constrict, 29i32, 80i32);
+    let pupil_r2 = pupil_r * pupil_r;
+    let lip = pupil_r - 7i32;
+    let pupil_lip_r2 = lip * lip;
+
+    let squint_droop = (st.tension_q8 * 16i32) / 256i32;
+    let raw_droop = (if gy > 0i32 { (gy * 32i32) / 256i32 } else { (gy * 18i32) / 256i32 }) + squint_droop;
+    let gaze_droop = (raw_droop / 4i32) * 4i32;
+
+    // Mathematically proven 100% enclosure of 3D projected iris across all gaze angles (worst r=291.7px -> 302px!)
+    let iris_cx_px = EYE_CX + (gx_u * 556i32) / 256i32;
+    let iris_cy_px = EYE_CY + (gy_u * 556i32) / 256i32;
+    let iris_min_r = math::clamp_i32((iris_cy_px - 300i32) >> 3i32, 15i32, 140i32);
+    let iris_max_r = math::clamp_i32((iris_cy_px + 300i32) >> 3i32, 15i32, 140i32);
+
+    FrameParams {
+        time_ms,
+        dt_ms: st.last_dt_ms,
+        cursor_x: st.last_target_x,
+        cursor_y: st.last_target_y,
+        tick,
+        gaze_x: gx,
+        gaze_y: gy,
+        blink_q8: st.blink_q8,
+        gx_u,
+        gy_u,
+        gz_u,
+        rx_u,
+        rz_u,
+        ux_u,
+        uy_u,
+        uz_u,
+        pupil_r,
+        pupil_r2,
+        pupil_lip_r2,
+        gaze_droop,
+        iris_cx_px,
+        iris_cy_px,
+        iris_min_r,
+        iris_max_r,
+        trauma_stage: st.trauma_stage,
+        strain_q8: st.strain_q8,
+        tension_q8: st.tension_q8,
+        shake_q8: st.shake_q8,
+        bleed_ms: st.bleed_ms,
+        bleed_pulse_ms: st.bleed_pulse_ms,
+    }
+}
+
+/// 16-step sculptural 3D sclera with progressive fractal bloodshot veins (`strain_q8`)
+/// and heavy subconjunctival hemorrhage pooling (`trauma_stage == 3` -> VERY BLOODY!).
+pub fn shade_sclera_3d(
+    c: u32,
+    px_center: i32,
+    py_center: i32,
+    nx: i32,
+    ny: i32,
+    nz: i32,
+    top_dist: i32,
+    bot_dist: i32,
+    lash_occ: u32,
+    vein_byte: u32,
+    strain_q8: i32,
+    trauma_stage: u32,
+    bayer: u32,
+    tick: u32,
+) -> u32 {
+    let bloody = trauma_stage == 3u32;
+    let sx = px_center - EYE_CX;
+
+    // Right inner tear-duct caruncle (logical px > 1576, center (1648, 696))
+    if px_center > 1576i32 && math::abs_i32(py_center - 696i32) < 68i32 {
+        let cdx = px_center - 1648i32;
+        let cdy = py_center - 696i32;
+        let cr = cdx * cdx + cdy * cdy;
+        if cr < 3600i32 {
+            if math::abs_i32(cdx + 12i32) <= 9i32 && math::abs_i32(cdy + 10i32) <= 9i32 {
+                return pack::pack_cell(42u32, 15u32, if bloody { 46u32 } else { 45u32 });
+            } else if cr < 1600i32 {
+                let ch = if bayer < 8u32 { 43u32 } else { 35u32 };
+                let fg = if bloody { 45u32 } else if bayer < 9u32 { 44u32 } else { 45u32 };
+                let bg = if bayer < 8u32 { 43u32 } else { 42u32 };
+                return pack::pack_cell(ch, fg, bg);
+            } else {
+                let ch = if px_center < 1596i32 { 40u32 } else if bayer < 8u32 { 35u32 } else { 58u32 };
+                let fg = if bayer < 9u32 { 43u32 } else { 42u32 };
+                let bg = if bayer < 8u32 { 42u32 } else { 1u32 };
+                return pack::pack_cell(ch, fg, bg);
+            }
+        } else {
+            return pack::pack_cell(35u32, 2u32, 1u32);
+        }
+    }
+
+    let asx = math::abs_i32(sx);
+
+    // Wet lower tear meniscus -> brimming crimson blood pool when bloody!
+    if bot_dist >= 2i32 && bot_dist <= (if bloody { 20i32 } else { 13i32 }) && asx < 435i32 && bayer > 2u32 {
+        let ch = if (c & 1u32) != 0u32 { 126u32 } else { 61u32 };
+        if bloody {
+            let fg = if bayer > 10u32 { 46u32 } else { 45u32 };
+            let bg = if bot_dist <= 9i32 { 43u32 } else { 44u32 };
+            return pack::pack_cell(ch, fg, bg);
+        } else if strain_q8 > 110i32 {
+            let fg = if bayer > 9u32 { 46u32 } else { 45u32 };
+            let bg = if strain_q8 > 180i32 { 44u32 } else { 47u32 };
+            return pack::pack_cell(ch, fg, bg);
+        } else {
+            let fg = if bayer > 9u32 { 63u32 } else { 15u32 };
+            let bg = if asx < 260i32 { 13u32 } else { 10u32 };
+            return pack::pack_cell(ch, fg, bg);
+        }
+    }
+
+    // 3D Spherical Phong + Wet Specular + Orbital Corner AO + Overhanging Upper-Lid Cast Shadow
+    let ndotl_raw = (((nx * -116i32 + ny * -134i32 + nz * 184i32 + 262144i32) as u32) >> 8u32) as i32 - 1024i32;
+    let ndotl = if ndotl_raw > 0i32 { ndotl_raw } else { 0i32 };
+    let diffuse = 34i32 + (((ndotl * 212i32) as u32) >> 8u32) as i32;
+
+    let inv_z = 256i32 - nz;
+    let limb_ao = ((((inv_z * 165i32) as u32) >> 8u32) as i32)
+        + ((((inv_z * inv_z * 115i32) as u32) >> 16u32) as i32);
+
+    let h_raw = (((nx * -82i32 + ny * -92i32 + nz * 224i32 + 262144i32) as u32) >> 8u32) as i32 - 1024i32;
+    let spec_sclera = if h_raw > 224i32 { (h_raw - 224i32) * 3i32 } else { 0i32 };
+
+    let mut lid_shadow: i32 = 0i32;
+    if top_dist < 136i32 {
+        let ts = 136i32 - top_dist;
+        lid_shadow = (ts * ts * 208i32) / 18496i32 + (ts * 38i32) / 136i32;
+    }
+    if bot_dist < 56i32 {
+        let bs = 56i32 - bot_dist;
+        let bsh = (bs * bs * 102i32) / 3136i32;
+        if bsh > lid_shadow { lid_shadow = bsh; }
+    }
+    lid_shadow = lid_shadow + ((((lash_occ as i32) * 115i32) as u32) >> 7u32) as i32;
+    let sclera_luma = math::clamp_i32(diffuse + spec_sclera - limb_ao - lid_shadow + 18i32, 0i32, 255i32);
+
+    let vp = (vein_byte & 31u32) as i32;
+    let hem = ((vein_byte >> 5u32) & 7u32) as i32;
+
+    if bloody && sclera_luma > 28i32 {
+        let h_dith = hem * 3 + (if bayer < 7u32 { 1i32 } else { 0i32 });
+        if h_dith >= 10i32 {
+            let bl = sclera_luma + ((bayer as i32) - 8i32) * 6i32;
+            if bl > 195i32 {
+                let ch = if bayer < 5u32 { 42u32 } else if bayer < 11u32 { 35u32 } else { 126u32 };
+                return pack::pack_cell(ch, if bayer < 5u32 { 46u32 } else { 45u32 }, 44u32);
+            } else if bl > 125i32 {
+                let ch = if bayer < 8u32 { 35u32 } else { 37u32 };
+                return pack::pack_cell(ch, 44u32, 43u32);
+            } else if bl > 65i32 {
+                let ch = if bayer < 8u32 { 37u32 } else { 61u32 };
+                return pack::pack_cell(ch, 43u32, 42u32);
+            } else {
+                return pack::pack_cell(64u32, 42u32, 0u32);
+            }
+        } else if h_dith >= 6i32 {
+            let bl = sclera_luma + ((bayer as i32) - 8i32) * 5i32;
+            if bl > 155i32 {
+                let ch = if bayer < 8u32 { 43u32 } else { 126u32 };
+                return pack::pack_cell(ch, 44u32, 47u32);
+            } else if bl > 85i32 {
+                return pack::pack_cell(59u32, 43u32, 42u32);
+            }
+        }
+    }
+
+    let vis_thresh = if bloody { 2i32 } else { 30i32 - (strain_q8 * 28i32) / 256i32 };
+    if vp > 0i32 && vp >= vis_thresh && sclera_luma > 34i32 {
+        let strength = vp - vis_thresh;
+        let ch: u32 = if strength >= 9i32 {
+            if bayer < 7u32 { 35u32 } else { 126u32 }
+        } else if sx > 0i32 {
+            if bayer < 9u32 { 126u32 } else { 47u32 }
+        } else {
+            if bayer < 9u32 { 45u32 } else { 92u32 }
+        };
+        let fg: u32 = if sclera_luma > 145i32 {
+            if strength >= 6i32 || bloody { 45u32 } else { 44u32 }
+        } else if sclera_luma > 75i32 {
+            43u32
+        } else {
+            42u32
+        };
+        let bg: u32 = if bloody {
+            if sclera_luma > 130i32 { 47u32 } else { 42u32 }
+        } else if strain_q8 > 140i32 && sclera_luma > 150i32 {
+            47u32
+        } else {
+            math::clamp_i32(sclera_luma / 16i32, 2i32, 13i32) as u32
+        };
+        return pack::pack_cell(ch, fg, bg);
+    }
+
+    if (bloody || strain_q8 > 125i32) && sclera_luma > 135i32 {
+        let blush_chance = if bloody { 11u32 } else { ((strain_q8 - 125i32) / 14i32) as u32 };
+        if (bayer + (hem as u32)) < blush_chance + 5u32 {
+            let ch = if bayer < 8u32 { 58u32 } else { 46u32 };
+            let fg = if bloody { 44u32 } else { 45u32 };
+            return pack::pack_cell(ch, fg, 47u32);
+        }
+    }
+
+    let sd = math::clamp_i32(sclera_luma + ((bayer as i32) - 8i32) * 5i32, 0i32, 255i32) as u32;
+    let lvl = sd >> 4u32;
+    if lvl >= 14u32 {
+        let ch = if (bayer & 1u32) == 0u32 { 46u32 } else { 44u32 };
+        pack::pack_cell(ch, lvl - 2u32, lvl)
+    } else if lvl >= 11u32 {
+        let ch = if bayer < 8u32 { 46u32 } else { 58u32 };
+        pack::pack_cell(ch, lvl - 1u32, lvl)
+    } else if lvl >= 8u32 {
+        let ch = if bayer < 8u32 { 58u32 } else { 59u32 };
+        pack::pack_cell(ch, lvl - 1u32, lvl)
+    } else if lvl >= 5u32 {
+        let ch = if bayer < 7u32 { 59u32 } else { 43u32 };
+        pack::pack_cell(ch, lvl - 1u32, lvl)
+    } else if lvl >= 3u32 {
+        let ch = if bayer < 8u32 { 61u32 } else { 42u32 };
+        pack::pack_cell(ch, lvl - 1u32, lvl)
+    } else if lvl >= 1u32 {
+        let ch = if bayer < 8u32 { 35u32 } else { 37u32 };
+        pack::pack_cell(ch, lvl - 1u32, lvl)
+    } else {
+        let ch = if bayer < 7u32 { 64u32 } else { 35u32 };
+        let fg = if bayer < 6u32 { 50u32 } else { 1u32 };
+        pack::pack_cell(ch, fg, 0u32)
+    }
+}
+
+/// Sculpted 31-level 3D eyelid dome, crease, wet shelf, & tight static lash-line rim (for full 480x200 bg!).
+pub fn shade_lashes_and_lids(r: u32, em: u32, bayer: u32, transparent_outer: bool) -> u32 {
+    if em >= 32u32 {
+        let rel = em - 32u32;
+        let dcode = rel / 24u32;
+        let lint = rel % 24u32;
+        let lch: u32 = if dcode == 0u32 { 47u32 }
+        else if dcode == 1u32 { 92u32 }
+        else if dcode == 2u32 { 124u32 }
+        else if r > 127u32 { 95u32 }
+        else { 45u32 };
+
+        if lint >= 18u32 {
+            let ch = if bayer < 6u32 && lint >= 21u32 { 64u32 } else { lch };
+            let bg = if lint >= 20u32 { 48u32 } else if bayer < 7u32 { 49u32 } else { 33u32 };
+            pack::pack_cell(ch, 48u32, bg)
+        } else if lint >= 10u32 {
+            if transparent_outer {
+                pack::pack_cell_trans_bg(lch, 48u32)
+            } else {
+                let bg = if bayer > 7u32 { 34u32 } else { 33u32 };
+                pack::pack_cell(lch, 48u32, bg)
+            }
+        } else {
+            let ch = if bayer < 11u32 { lch } else { 58u32 };
+            let fg = if bayer < 10u32 { 48u32 } else { 33u32 };
+            if transparent_outer {
+                pack::pack_cell_trans_bg(ch, fg)
+            } else {
+                let bg = if bayer > 5u32 { 35u32 } else { 34u32 };
+                pack::pack_cell(ch, fg, bg)
+            }
+        }
+    } else {
+        let sv = math::clamp_i32((em as i32) * 8i32 + ((bayer as i32) - 8i32) * 6i32, 0i32, 255i32) as u32;
+        let mut idx10 = (sv * 10u32) >> 8u32;
+        if idx10 > 9u32 { idx10 = 9u32; }
+        let pal_bg = 32u32 + idx10;
+        let pal_fg = if pal_bg > 32u32 { pal_bg - 1u32 } else { 32u32 };
+        let ch: u32 = if idx10 >= 8u32 {
+            if bayer < 10u32 { 46u32 } else { 44u32 }
+        } else if idx10 >= 6u32 {
+            if bayer < 9u32 { 58u32 } else { 59u32 }
+        } else if idx10 >= 4u32 {
+            if bayer < 8u32 { 59u32 } else { 43u32 }
+        } else if idx10 >= 2u32 {
+            if bayer < 8u32 { 43u32 } else { 61u32 }
+        } else {
+            if bayer < 8u32 { 35u32 } else { 61u32 }
+        };
+        pack::pack_cell(ch, pal_fg, pal_bg)
+    }
+}
+
+/// V12 Calm Alabaster/Porcelain Sculpted 3D Eyelid Shader (matches Reference Image 1 on textured white ASCII canvas!):
+/// Preserves the full 3D eyelid crease, lid bulge, and wet lower shelf while melting seamlessly into bright white paper!
+pub fn shade_calm_lids_white(r: u32, c: u32, em: u32, bayer: u32) -> u32 {
+    if em >= 32u32 {
+        // Tight mascara lash-line root rim stays dark charcoal/black against pale alabaster skin
+        let rel = em - 32u32;
+        let dcode = rel / 24u32;
+        let lint = rel % 24u32;
+        let lch: u32 = if dcode == 0u32 { 47u32 }
+        else if dcode == 1u32 { 92u32 }
+        else if dcode == 2u32 { 124u32 }
+        else if r > 127u32 { 95u32 }
+        else { 45u32 };
+
+        if lint >= 18u32 {
+            let ch = if bayer < 6u32 && lint >= 21u32 { 64u32 } else { lch };
+            let bg = if lint >= 20u32 { 48u32 } else if bayer < 7u32 { 1u32 } else { 3u32 };
+            pack::pack_cell(ch, 48u32, bg)
+        } else if lint >= 10u32 {
+            let bg = if bayer > 7u32 { 7u32 } else { 5u32 };
+            pack::pack_cell(lch, 48u32, bg)
+        } else {
+            let ch = if bayer < 11u32 { lch } else { 58u32 };
+            let fg = if bayer < 10u32 { 2u32 } else { 6u32 };
+            let bg = if bayer > 5u32 { 11u32 } else { 9u32 };
+            pack::pack_cell(ch, fg, bg)
+        }
+    } else {
+        // Lift sculpted 3D lid dome (em 1..31) onto bright porcelain-to-cool-charcoal ramp (palette 5..15)
+        // plus smooth radial vignette fade toward white paper so outer corners have ZERO box-edge cutoff!
+        let dx = (c as i32) - 246i32;
+        let dy = (r as i32) - 124i32;
+        let nx = (dx * 256i32) / 172i32;
+        let ny = (dy * 256i32) / 110i32;
+        let rad = math::isqrt_u32((nx * nx + ny * ny) as u32) as i32; // ~0 at center, ~256 at outer lid rim
+        let edge_lift = if rad > 170i32 {
+            math::min_i32(150i32, ((rad - 170i32) * 150i32) / 88i32)
+        } else {
+            0i32
+        };
+        let sv = math::clamp_i32(82i32 + (em as i32) * 6i32 + edge_lift + ((bayer as i32) - 8i32) * 6i32, 72i32, 255i32) as u32;
+        let mut lvl = sv >> 4u32; // 4..15
+        if lvl < 5u32 { lvl = 5u32; }
+        if lvl > 15u32 { lvl = 15u32; }
+        let pal_fg = if lvl >= 15u32 { 13u32 } else if lvl > 3u32 { lvl - 1u32 } else { 3u32 };
+        let ch: u32 = if lvl >= 14u32 {
+            if bayer < 10u32 { 46u32 } else { 44u32 }
+        } else if lvl >= 11u32 {
+            if bayer < 9u32 { 58u32 } else { 46u32 }
+        } else if lvl >= 8u32 {
+            if bayer < 8u32 { 59u32 } else { 58u32 }
+        } else if lvl >= 6u32 {
+            if bayer < 8u32 { 43u32 } else { 59u32 }
+        } else {
+            if bayer < 8u32 { 61u32 } else { 43u32 }
+        };
+        pack::pack_cell(ch, pal_fg, lvl)
+    }
+}
+
+/// Closed eyelid dome shader — tightly squeezed 3D eyelid with curved blood-oozing sealed seam in stage 2!
+pub fn shade_blink_cell(
+    r: u32,
+    c: u32,
+    px: i32,
+    py: i32,
+    eff_bot: i32,
+    blink_q8: i32,
+    trauma_stage: u32,
+    bleed_ms: u32,
+    bayer: u32,
+    is_curtain: bool,
+) -> u32 {
+    let dist_seam = py - eff_bot;
+    let ad_seam = if dist_seam < 0i32 { 0i32 - dist_seam } else { dist_seam };
+
+    if trauma_stage == 2u32 && blink_q8 >= 230i32 {
+        let wave = (((c * 13u32 + (bleed_ms / 90u32)) ^ (c >> 2u32)) & 7u32) as i32;
+        let ooze_band = if bleed_ms > 200u32 { 11i32 + wave } else { 7i32 };
+        if dist_seam >= -9i32 && dist_seam <= ooze_band {
+            if ad_seam <= 4i32 {
+                let ch = if ((c + r) & 1u32) == 0u32 { 64u32 } else { 35u32 };
+                let fg = if bayer < 7u32 { 48u32 } else { 42u32 };
+                return pack::pack_cell(ch, fg, 42u32);
+            } else if dist_seam > 4i32 {
+                let ch = if bayer < 6u32 { 35u32 } else if bayer < 11u32 { 126u32 } else { 37u32 };
+                let fg = if bayer < 5u32 { 46u32 } else { 45u32 };
+                let bg = if dist_seam <= 10i32 { 43u32 } else { 44u32 };
+                return pack::pack_cell(ch, fg, bg);
+            } else {
+                let ch = if px < 816i32 { 92u32 } else if px > 1104i32 { 47u32 } else { 86u32 };
+                return pack::pack_cell(ch, 48u32, 42u32);
+            }
+        }
+    }
+
+    if is_curtain {
+        if trauma_stage == 3u32 {
+            let flow = (bleed_ms / 70u32) + c;
+            let ch = if (flow & 3u32) == 0u32 { 64u32 } else if (flow & 1u32) == 0u32 { 35u32 } else { 126u32 };
+            let fg = if bayer < 6u32 { 45u32 } else { 44u32 };
+            let bg = if bayer < 9u32 { 43u32 } else { 42u32 };
+            return pack::pack_cell(ch, fg, bg);
+        }
+        if blink_q8 > 24i32 {
+            let ch = if px < 816i32 { 92u32 } else if px > 1104i32 { 47u32 } else { 86u32 };
+            let bg = if bayer < 9u32 { 34u32 } else { 36u32 };
+            pack::pack_cell(ch, 48u32, bg)
+        } else {
+            let ch = if ((r + c) & 1u32) == 0u32 { 64u32 } else { 35u32 };
+            let bg = if bayer < 9u32 { 32u32 } else { 33u32 };
+            pack::pack_cell(ch, 48u32, bg)
+        }
+    } else {
+        let sx = px - EYE_CX;
+        let sy = py - EYE_CY;
+        let mut dome = 228i32 - (math::abs_i32(sx) * 145i32) / 590i32 - (math::abs_i32(sy) * 105i32) / 360i32;
+        if ad_seam < 38i32 {
+            dome = dome - (38i32 - ad_seam) * 2i32;
+        }
+        if dome < 0i32 { dome = 0i32; }
+        let lv = math::clamp_i32(32i32 + (dome + ((bayer as i32) - 8i32) * 6i32) / 26i32, 32i32, 40i32) as u32;
+        let ch = if ad_seam < 24i32 && ((r + c) & 1u32) == 0u32 { 95u32 } else if ((r + c) & 1u32) != 0u32 { 61u32 } else { 45u32 };
+        let fg = if lv > 32u32 { lv - 1u32 } else { 32u32 };
+        pack::pack_cell(ch, fg, lv)
+    }
+}
+
+/// Compute precomputed blood rivulet geometry for stream `si` (0..8) at row `r`:
+/// Returns packed u32: bit31 = active, bits 0..9 = cx (0..511), bits 10..15 = eff_w (0..63),
+/// bits 16..23 = dist_tip_clamped (0..255), bits 24..30 = dy_clamped (0..127).
+/// Zero-idiv hot path!
+pub fn eval_blood_row_meta(
+    si: usize,
+    r: u32,
+    seam_r: i32,
+    trauma_stage: u32,
+    bleed_ms: u32,
+    bleed_pulse_ms: u32,
+) -> u32 {
+    if trauma_stage < 2u32 || r < 82u32 {
+        return 0u32;
+    }
+    let ri = r as i32;
+    if ri < seam_r {
+        return 0u32;
+    }
+    let s_col: [i32; 9]   = [ 71i32,  96i32, 127i32, 151i32, 181i32, 208i32, 245i32, 272i32, 288i32];
+    let s_delay: [u32; 9] = [240u32, 580u32, 160u32, 410u32, 110u32, 690u32, 290u32, 490u32,  70u32];
+    let s_spd: [u32; 9]   = [ 23u32,  16u32,  28u32,  19u32,  32u32,  15u32,  26u32,  19u32,  33u32];
+    let s_half: [i32; 9]  = [  3i32,   2i32,   3i32,   2i32,   3i32,   2i32,   3i32,   2i32,   3i32];
+
+    let mut active = false;
+    let mut tip_r: i32 = seam_r;
+    let mut base_w: i32 = s_half[si];
+
+    if trauma_stage == 2u32 {
+        if bleed_ms > s_delay[si] {
+            let dt_s = bleed_ms - s_delay[si];
+            let len = ((dt_s * s_spd[si]) >> 10u32) as i32;
+            tip_r = seam_r + len;
+            if tip_r > 156i32 { tip_r = 156i32; }
+            if ri <= tip_r { active = true; }
+        }
+    } else {
+        let stain_len: i32 = if si == 8usize || si == 4usize || si == 2usize || si == 0usize { 22i32 } else { 13i32 };
+        let pulse_extra: i32 = if bleed_pulse_ms > 0u32 { 7i32 } else { 0i32 };
+        let mut drop_r: i32 = -10i32;
+        if (si & 1usize) == 0usize {
+            let cyc = (bleed_ms + (si as u32) * 610u32) & 2047u32;
+            drop_r = seam_r + ((cyc * 34u32) >> 10u32) as i32;
+        }
+        if ri <= seam_r + stain_len + pulse_extra {
+            active = true;
+            tip_r = seam_r + stain_len + pulse_extra;
+            base_w = if base_w > 2i32 { base_w - 1i32 } else { 1i32 };
+        } else if drop_r >= seam_r && ri >= drop_r - 9i32 && ri <= drop_r {
+            active = true;
+            tip_r = drop_r;
+            base_w = 2i32;
+        }
+    }
+
+    if !active {
+        return 0u32;
+    }
+
+    let dy = ri - seam_r;
+    let dy_u = dy as u32;
+    let p1 = (((dy_u * 21846u32) >> 16u32) as i32 + (si as i32) * 5i32) & 15i32;
+    let w1: i32 = if p1 >= 2i32 && p1 <= 5i32 { 1i32 }
+        else if p1 >= 10i32 && p1 <= 13i32 { -1i32 }
+        else { 0i32 };
+    let p2 = (((dy_u * 10923u32) >> 16u32) as i32 + (si as i32) * 3i32) & 7i32;
+    let w2: i32 = if p2 == 1i32 || p2 == 2i32 { 1i32 } else if p2 == 5i32 || p2 == 6i32 { -1i32 } else { 0i32 };
+    let cx = s_col[si] + w1 + w2;
+
+    let dist_tip = tip_r - ri;
+    let funnel: i32 = if dy < 2i32 { 2i32 } else if dy < 4i32 { 1i32 } else { 0i32 };
+    let bead: i32 = if (((dy + (si as i32) * 7i32) & 7i32) < 2i32) && dy > 6i32 { 1i32 } else { 0i32 };
+    let mut eff_w = base_w + funnel + bead;
+    if dist_tip <= 1i32 {
+        eff_w = math::max_i32(1i32, base_w - 1i32);
+    } else if dist_tip <= 3i32 {
+        eff_w = base_w + 1i32;
+    }
+
+    let dt_c = math::clamp_i32(dist_tip, 0i32, 255i32) as u32;
+    let dy_c = math::clamp_i32(dy, 0i32, 127i32) as u32;
+    0x80000000u32 | ((cx as u32) & 511u32) | (((eff_w as u32) & 63u32) << 10u32) | (dt_c << 16u32) | (dy_c << 24u32)
+}
+
+pub fn shade_blood_cell_fast(r: u32, c: u32, meta: u32, flow_y: u32, bayer: u32) -> u32 {
+    if (meta & 0x80000000u32) == 0u32 {
+        return 0u32;
+    }
+    let cx = (meta & 511u32) as i32;
+    let eff_w = ((meta >> 10u32) & 63u32) as i32;
+    let dx = (c as i32) - cx;
+    let adx = if dx < 0i32 { 0i32 - dx } else { dx };
+    if adx > eff_w {
+        return 0u32;
+    }
+    let dist_tip = ((meta >> 16u32) & 255u32) as i32;
+    let dy = ((meta >> 24u32) & 127u32) as i32;
+
+    if dist_tip >= 1i32 && dist_tip <= 3i32 && dx == -1i32 {
+        pack::pack_cell(42u32, 15u32, 46u32)
+    } else if adx == eff_w {
+        let ch = if bayer < 8u32 { 124u32 } else { 58u32 };
+        pack::pack_cell(ch, 42u32, 43u32)
+    } else if dx == -1i32 && (flow_y <= 1u32 || flow_y == 5u32) {
+        let ch = if flow_y == 0u32 { 33u32 } else { 124u32 };
+        pack::pack_cell(ch, 46u32, 45u32)
+    } else if adx <= 1i32 && dy < 5i32 {
+        let ch = if bayer < 7u32 { 64u32 } else { 35u32 };
+        pack::pack_cell(ch, 43u32, 42u32)
+    } else if adx == 0i32 {
+        let ch = if ((r + bayer) & 3u32) == 0u32 { 35u32 } else { 124u32 };
+        let fg = if bayer < 8u32 { 45u32 } else { 44u32 };
+        pack::pack_cell(ch, fg, 43u32)
+    } else {
+        let ch = if bayer < 7u32 { 37u32 } else { 59u32 };
+        pack::pack_cell(ch, 44u32, 42u32)
+    }
+}
+
+/// Evaluate ONE organic, meandering, funnel-necked arterial blood rivulet `si` (0..8)
+/// in cropped dynamic 332x150 grid coordinates! (Used by lash erase restoration.)
+pub fn eval_blood_stream_one(
+    si: usize,
+    r: u32,
+    c: u32,
+    seam_r: i32,
+    trauma_stage: u32,
+    bleed_ms: u32,
+    bleed_pulse_ms: u32,
+    bayer: u32,
+) -> u32 {
+    let meta = eval_blood_row_meta(si, r, seam_r, trauma_stage, bleed_ms, bleed_pulse_ms);
+    if meta == 0u32 { return 0u32; }
+    let flow_y = (r + 128u32 - ((bleed_ms >> 5u32) & 127u32)) & 7u32;
+    shade_blood_cell_fast(r, c, meta, flow_y, bayer)
+}

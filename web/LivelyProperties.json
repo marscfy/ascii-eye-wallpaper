@@ -1,0 +1,29 @@
+{
+  "parallax": {
+    "type": "slider",
+    "min": 0,
+    "max": 100,
+    "step": 5,
+    "value": 65,
+    "text": "Gyro Parallax Strength"
+  },
+  "clickTrauma": {
+    "type": "checkbox",
+    "value": true,
+    "text": "Interactive Click Trauma & Nanobots"
+  },
+  "startStage": {
+    "type": "dropdown",
+    "value": 0,
+    "text": "Default Visual Mode",
+    "items": [
+      "Calm White (Interactive)",
+      "Full Glitch (Bloody Eye)"
+    ]
+  },
+  "resetEye": {
+    "type": "button",
+    "value": "Reset to Calm White",
+    "text": "Reset Eye"
+  }
+}

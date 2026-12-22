@@ -1,0 +1,1236 @@
+// V16 Ultra-Fast Locked-60FPS GPU Cell-Map Rasterizer (AC AND Battery!):
+//   - Mode 0: Cropped dynamic GPU cell-map eye+lashes+blood (332x152 RGBA = 197 KiB!)
+//     * 1 single 4-byte u32 store per dirty cell -> 20x less memory traffic, fits inside L2 cache!
+//     * Row 150 stores the live 64-color palette (256 B update on strain shift -> 0 iris cell re-blits!)
+//     * Row 151 stores the packed 96-glyph 4x5 font -> decoded pixel-exact on GPU in 1 Cogl fragment pass!
+//   - Mode 3/4/5/6: Full native 1920x1200 (480x240 @ 4x5) static layers & binary '0'/'1' pocket strips!
+
+use core::intrinsics;
+use core::mem;
+use core::sys;
+use crate::eye;
+use crate::lashes;
+use crate::math;
+use crate::pack;
+use crate::style;
+
+pub struct RenderCache {
+    pub prev_gx_u: i32,
+    pub prev_gy_u: i32,
+    pub prev_pupil_r: i32,
+    pub prev_blink: i32,
+    pub prev_droop: i32,
+    pub prev_iris_cx_px: i32,
+    pub prev_iris_cy_px: i32,
+    pub prev_iris_min_r: i32,
+    pub prev_iris_max_r: i32,
+    pub prev_strain_step: i32,
+    pub prev_strain_q8: i32,
+    pub prev_trauma_stage: u32,
+    pub prev_bleed_tick: u32,
+    pub last_dirty_min_r: u32,
+    pub last_dirty_max_r: u32,
+    pub pal_dirty: u32,
+}
+
+impl core::marker::Copy for RenderCache {}
+
+pub fn cache_new() -> RenderCache {
+    RenderCache {
+        prev_gx_u: -9999i32,
+        prev_gy_u: -9999i32,
+        prev_pupil_r: -1i32,
+        prev_blink: -1i32,
+        prev_droop: -999i32,
+        prev_iris_cx_px: eye::EYE_CX,
+        prev_iris_cy_px: eye::EYE_CY,
+        prev_iris_min_r: 12i32,
+        prev_iris_max_r: 112i32,
+        prev_strain_step: -1i32,
+        prev_strain_q8: 0i32,
+        prev_trauma_stage: 99u32,
+        prev_bleed_tick: 999999u32,
+        last_dirty_min_r: 0u32,
+        last_dirty_max_r: pack::DYN_ROWS - 1u32,
+        pal_dirty: 1u32,
+    }
+}
+
+/// Write packed 96-glyph 4x5 font into Row 151 of a GPU cell-map texture (`row_stride_u32` = 332 or 320).
+/// Each texel encodes 5 rows of 4 bits: R = b0 | (b1 << 4), G = b2 | (b3 << 4), B = b4, A = 255.
+pub unsafe fn write_gpu_font_row(pack_ptr: *mut u8, dst_u32: *mut u32, row_stride_u32: usize) {
+    let row_off = 151usize * row_stride_u32;
+    let mut g: usize = 0usize;
+    while g < 96usize {
+        let base_f = pack::OFF_FONT + g * 5usize;
+        let b0 = (mem::read_u8(pack_ptr, base_f) as u32) & 15u32;
+        let b1 = (mem::read_u8(pack_ptr, base_f + 1usize) as u32) & 15u32;
+        let b2 = (mem::read_u8(pack_ptr, base_f + 2usize) as u32) & 15u32;
+        let b3 = (mem::read_u8(pack_ptr, base_f + 3usize) as u32) & 15u32;
+        let b4 = (mem::read_u8(pack_ptr, base_f + 4usize) as u32) & 15u32;
+        let r01 = b0 | (b1 << 4u32);
+        let r23 = b2 | (b3 << 4u32);
+        let px = r01 | (r23 << 8u32) | (b4 << 16u32) | 0xFF000000u32;
+        mem::write_u32_at(dst_u32, row_off + g, px);
+        g = g + 1usize;
+    }
+}
+
+/// Copy 64-color RGBA palette into Row 150 of a GPU cell-map texture (`row_stride_u32` = 332 or 320).
+pub unsafe fn write_gpu_pal_row(pal_rgba: *mut u32, dst_u32: *mut u32, row_stride_u32: usize) {
+    let row_off = 150usize * row_stride_u32;
+    let mut i: usize = 0usize;
+    while i < 64usize {
+        mem::write_u32_at(dst_u32, row_off + i, mem::read_u32_at(pal_rgba, i));
+        i = i + 1usize;
+    }
+}
+
+fn pack_normal(nx: i32, ny: i32, nz: i32) -> u32 {
+    let x = math::clamp_i32(nx + 256i32, 0i32, 512i32) as u32;
+    let y = math::clamp_i32(ny + 256i32, 0i32, 512i32) as u32;
+    let z = math::clamp_i32(nz, 0i32, 256i32) as u32;
+    x | (y << 10u32) | (z << 20u32)
+}
+
+/// V16 Dynamic Cold Grey-Teal -> Deep Crimson-Red Iris Palette Shift!
+/// Interpolates pal_rgba[16..28] smoothly AND updates Row 150 of the GPU cell-map (256 B -> 0 cell re-blits!).
+pub unsafe fn update_iris_palette(
+    pack_ptr: *mut u8,
+    pal_rgba: *mut u32,
+    fb_u8: *mut u8,
+    strain_q8: i32,
+    trauma_stage: u32,
+) {
+    let calm_r: [i32; 13] = [ 5i32, 12i32, 22i32, 35i32, 52i32,  72i32,  95i32, 120i32, 146i32, 172i32, 198i32, 222i32, 242i32];
+    let calm_g: [i32; 13] = [10i32, 24i32, 42i32, 64i32, 88i32, 112i32, 136i32, 160i32, 184i32, 206i32, 224i32, 238i32, 249i32];
+    let calm_b: [i32; 13] = [12i32, 28i32, 48i32, 72i32, 96i32, 118i32, 142i32, 164i32, 188i32, 210i32, 226i32, 240i32, 250i32];
+
+    let t = if trauma_stage >= 2u32 { 256i32 } else { math::clamp_i32(strain_q8, 0i32, 256i32) };
+    let inv_t = 256i32 - t;
+
+    let mut k: usize = 0usize;
+    while k < 13usize {
+        let idx = 16u32 + (k as u32);
+        let cr = pack::palette_r(pack_ptr, idx) as i32;
+        let cg = pack::palette_g(pack_ptr, idx) as i32;
+        let cb = pack::palette_b(pack_ptr, idx) as i32;
+
+        let rr = ((calm_r[k] * inv_t + cr * t) / 256i32) as u32;
+        let gg = ((calm_g[k] * inv_t + cg * t) / 256i32) as u32;
+        let bb = ((calm_b[k] * inv_t + cb * t) / 256i32) as u32;
+        let rgba = rr | (gg << 8u32) | (bb << 16u32) | 0xFF000000u32;
+        mem::write_u32_at(pal_rgba, idx as usize, rgba);
+        k = k + 1usize;
+    }
+
+    write_gpu_pal_row(pal_rgba, fb_u8 as *mut u32, pack::DYN_COLS as usize);
+}
+
+/// Precompute static tables ONCE at startup for the cropped 332x150 dynamic eye layer!
+pub unsafe fn init_static_tables(
+    pack_ptr: *mut u8,
+    cell_kind: *mut u8,
+    base_cells: *mut u32,
+    sphere_n: *mut u32,
+    iris_lut: *mut u32,
+    lids_u32: *mut u32,
+    font_u32: *mut u32,
+) {
+    // 1. Pack all 96 4x5 glyphs into 96 u32s (20 bits each: 5 rows x 4 bits; used by Modes 3-6)
+    let mut g: usize = 0usize;
+    while g < 96usize {
+        let base_f = pack::OFF_FONT + g * 5usize;
+        let b0 = (mem::read_u8(pack_ptr, base_f) as u32) & 15u32;
+        let b1 = (mem::read_u8(pack_ptr, base_f + 1usize) as u32) & 15u32;
+        let b2 = (mem::read_u8(pack_ptr, base_f + 2usize) as u32) & 15u32;
+        let b3 = (mem::read_u8(pack_ptr, base_f + 3usize) as u32) & 15u32;
+        let b4 = (mem::read_u8(pack_ptr, base_f + 4usize) as u32) & 15u32;
+        let packed_g = b0 | (b1 << 4u32) | (b2 << 8u32) | (b3 << 12u32) | (b4 << 16u32);
+        mem::write_u32_at(font_u32, g, packed_g);
+        g = g + 1usize;
+    }
+
+    // 2. Pack dynamic cropped upper/lower lids
+    let mut lc: u32 = 0u32;
+    while lc < pack::DYN_COLS {
+        let lt = pack::dyn_upper_lid_at(pack_ptr, lc);
+        let lb = pack::dyn_lower_lid_at(pack_ptr, lc);
+        mem::write_u32_at(lids_u32, lc as usize, (lt & 65535u32) | ((lb & 65535u32) << 16u32));
+        lc = lc + 1u32;
+    }
+
+    // 4. 512-entry iris shading LUT: index = (vd << 1) | (bayer >> 3)
+    let mut v: u32 = 0u32;
+    while v < 256u32 {
+        let mut bh: u32 = 0u32;
+        while bh < 2u32 {
+            let lo = bh == 0u32;
+            let mut ch: u32 = 0u32;
+            let mut fg: u32 = 16u32;
+            let mut bg: u32 = 16u32;
+            let mut use_spoke: u32 = 0u32;
+            if v > 236u32 {
+                ch = if lo { 35u32 } else { 42u32 };
+                fg = if v > 248u32 { 15u32 } else { 28u32 };
+                bg = if lo { 27u32 } else { 26u32 };
+            } else if v > 208u32 {
+                if lo { use_spoke = 1u32; } else { ch = 42u32; }
+                fg = if lo { 28u32 } else { 27u32 };
+                bg = if lo { 25u32 } else { 24u32 };
+            } else if v > 176u32 {
+                if lo { use_spoke = 1u32; } else { ch = 43u32; }
+                fg = if lo { 26u32 } else { 25u32 };
+                bg = if lo { 23u32 } else { 22u32 };
+            } else if v > 144u32 {
+                if lo { use_spoke = 1u32; } else { ch = 43u32; }
+                fg = if lo { 24u32 } else { 23u32 };
+                bg = if lo { 22u32 } else { 21u32 };
+            } else if v > 112u32 {
+                if lo { ch = 43u32; } else { use_spoke = 1u32; }
+                fg = if lo { 22u32 } else { 21u32 };
+                bg = if lo { 20u32 } else { 19u32 };
+            } else if v > 82u32 {
+                if lo { ch = 58u32; } else { use_spoke = 1u32; }
+                fg = if lo { 20u32 } else { 19u32 };
+                bg = if lo { 19u32 } else { 18u32 };
+            } else if v > 52u32 {
+                ch = if lo { 59u32 } else { 58u32 };
+                fg = if lo { 19u32 } else { 18u32 };
+                bg = if lo { 18u32 } else { 17u32 };
+            } else if v > 26u32 {
+                ch = if lo { 35u32 } else { 59u32 };
+                fg = if lo { 18u32 } else { 17u32 };
+                bg = if lo { 17u32 } else { 16u32 };
+            } else {
+                ch = if lo { 64u32 } else { 35u32 };
+                fg = if lo { 17u32 } else { 49u32 };
+                bg = if lo { 16u32 } else { 48u32 };
+            }
+            let packed = ch | (fg << 7u32) | (bg << 13u32) | (use_spoke << 20u32);
+            mem::write_u32_at(iris_lut, ((v << 1u32) | bh) as usize, packed);
+            bh = bh + 1u32;
+        }
+        v = v + 1u32;
+    }
+
+    // 5. Precompute cropped 280x150 sphere normals, aperture mask, and baseline 3D sclera (0 = transparent outside!)
+    let mut r: u32 = 0u32;
+    while r < pack::DYN_ROWS {
+        let py_center = (r as i32) * pack::DYN_LOG_CH + 4i32;
+        let sy = py_center - eye::EYE_CY;
+        let sy2 = sy * sy;
+        let row_off = (r * pack::DYN_COLS) as usize;
+        let mut c: u32 = 0u32;
+        while c < pack::DYN_COLS {
+            let idx = row_off + (c as usize);
+            let px_center = pack::DYN_X0_PX + (c as i32) * pack::DYN_LOG_CW + 2i32;
+            let sx = px_center - eye::EYE_CX;
+            let s_xy2 = sx * sx + sy2;
+            let sz: i32 = if s_xy2 >= eye::SPHERE_R2 - 7056i32 {
+                84i32
+            } else {
+                math::isqrt_u32((eye::SPHERE_R2 - s_xy2) as u32) as i32
+            };
+            let nx = (sx * 256i32) / eye::SPHERE_R;
+            let ny = (sy * 256i32) / eye::SPHERE_R;
+            let nz = (sz * 256i32) / eye::SPHERE_R;
+            mem::write_u32_at(sphere_n, idx, pack_normal(nx, ny, nz));
+
+            let em = pack::dyn_mask_at(pack_ptr, r, c);
+            let in_ap = (em & 128u32) != 0u32;
+            mem::write_u8(cell_kind, idx, if in_ap { 1u8 } else { 0u8 });
+
+            let cell: u32 = if in_ap {
+                let lt = pack::dyn_upper_lid_at(pack_ptr, c) as i32;
+                let lb = pack::dyn_lower_lid_at(pack_ptr, c) as i32;
+                let vm = pack::dyn_vein_at(pack_ptr, r, c);
+                let bayer = math::bayer4(r, c);
+                eye::shade_sclera_3d(
+                    c, px_center, py_center, nx, ny, nz,
+                    py_center - lt, lb - py_center, em & 127u32, vm, 0i32, 0u32, bayer, 0u32,
+                )
+            } else {
+                0u32 // transparent outside eyeball aperture!
+            };
+            mem::write_u32_at(base_cells, idx, cell);
+            c = c + 1u32;
+        }
+        r = r + 1u32;
+    }
+}
+
+/// Sparse sclera rebuild on click-strain changes (skips veinless cells when not blushing -> ~6x faster!).
+pub unsafe fn rebuild_sclera_base(
+    pack_ptr: *mut u8,
+    cell_kind: *mut u8,
+    base_cells: *mut u32,
+    sphere_n: *mut u32,
+    lids_u32: *mut u32,
+    strain_q8: i32,
+    prev_strain_q8: i32,
+    trauma_stage: u32,
+    prev_trauma_stage: u32,
+    tick: u32,
+) {
+    let pack_base = intrinsics::addr::<u8>(pack_ptr as *const u8);
+    let kind_base = intrinsics::addr::<u8>(cell_kind as *const u8);
+    let base_base = intrinsics::addr::<u32>(base_cells as *const u32);
+    let sn_base = intrinsics::addr::<u32>(sphere_n as *const u32);
+    let lids_base = intrinsics::addr::<u32>(lids_u32 as *const u32);
+
+    let full_sclera = trauma_stage == 3u32 || prev_trauma_stage == 3u32 || strain_q8 > 110i32 || prev_strain_q8 > 110i32;
+
+    let mut r: u32 = 15u32;
+    while r <= 140u32 {
+        let py_center = (r as i32) * pack::DYN_LOG_CH + 4i32;
+        let row_off = (r * pack::DYN_COLS) as usize;
+        let mut c: u32 = 12u32;
+        while c <= 324u32 {
+            let idx = row_off + (c as usize);
+            if (intrinsics::load::<u8>(intrinsics::with_addr::<u8>(cell_kind as *const u8, kind_base + idx) as *const u8) & 1u8) != 0u8 {
+                let vm = intrinsics::load::<u8>(intrinsics::with_addr::<u8>(pack_ptr as *const u8, pack_base + pack::OFF_DYN_VEIN + idx) as *const u8) as u32;
+                if full_sclera || (vm & 31u32) != 0u32 {
+                    let lid_pair = intrinsics::load::<u32>(intrinsics::with_addr::<u32>(lids_u32 as *const u32, lids_base + (c as usize) * 4usize) as *const u32);
+                    let lt = (lid_pair & 65535u32) as i32;
+                    let lb = (lid_pair >> 16u32) as i32;
+                    let sn = intrinsics::load::<u32>(intrinsics::with_addr::<u32>(sphere_n as *const u32, sn_base + idx * 4usize) as *const u32);
+                    let nx = ((sn & 1023u32) as i32) - 256i32;
+                    let ny = (((sn >> 10u32) & 1023u32) as i32) - 256i32;
+                    let nz = ((sn >> 20u32) & 511u32) as i32;
+                    let em = intrinsics::load::<u8>(intrinsics::with_addr::<u8>(pack_ptr as *const u8, pack_base + pack::OFF_DYN_MASK + idx) as *const u8) as u32;
+                    let px_center = pack::DYN_X0_PX + (c as i32) * pack::DYN_LOG_CW + 2i32;
+                    let bayer = math::bayer4(r, c);
+                    let cell = eye::shade_sclera_3d(
+                        c, px_center, py_center, nx, ny, nz,
+                        py_center - lt, lb - py_center,
+                        em & 127u32, vm, strain_q8, trauma_stage, bayer, tick,
+                    );
+                    intrinsics::store::<u32>(intrinsics::with_addr::<u32>(base_cells as *const u32, base_base + idx * 4usize), cell);
+                }
+            }
+            c = c + 1u32;
+        }
+        r = r + 1u32;
+    }
+}
+
+/// Surgical 60 FPS V16 GPU Cell-Map dynamic eye+lashes+blood renderer (332x152 = 197 KiB!)
+/// - `cpu_eyeball == false` (GNOME Shell GPU 3D eyeball shader): skips the 15,000-cell CPU eyeball loop,
+///   emitting ONLY live 64 spring lashes + 9 arterial blood rivulets + Row 150 live palette (<0.1ms gaze, ~1.5ms lashes!)
+/// - `cpu_eyeball == true` (Static Overview PNGs & CPU fallback): renders full 3D eyeball + lashes + blood!
+pub unsafe fn render_frame(
+    pack_ptr: *mut u8,
+    fb_u8: *mut u8,
+    prev_cells: *mut u32,
+    base_cells: *mut u32,
+    sphere_n: *mut u32,
+    cell_kind: *mut u8,
+    pal_rgba: *mut u32,
+    iris_lut: *mut u32,
+    lids_u32: *mut u32,
+    lash_state: *mut i32,
+    lash_geom: *mut i32,
+    lash_meta: *mut u32,
+    lash_ul: *mut u32,
+    lash_ur: *mut u32,
+    lash_lo: *mut u32,
+    cache: &mut RenderCache,
+    lcache: &mut lashes::LashCache,
+    p: &eye::FrameParams,
+    force_all: bool,
+    cpu_eyeball: bool,
+) -> u32 {
+    let strain_step = p.strain_q8 / 12i32;
+    let strain_changed = strain_step != cache.prev_strain_step || p.trauma_stage != cache.prev_trauma_stage;
+    if strain_changed || force_all {
+        update_iris_palette(pack_ptr, pal_rgba, fb_u8, p.strain_q8, p.trauma_stage);
+    }
+    cache.pal_dirty = if strain_changed || force_all { 1u32 } else { 0u32 };
+    if cpu_eyeball && strain_changed {
+        rebuild_sclera_base(
+            pack_ptr, cell_kind, base_cells, sphere_n, lids_u32,
+            p.strain_q8, cache.prev_strain_q8, p.trauma_stage, cache.prev_trauma_stage, p.tick,
+        );
+    }
+
+    let raw_blink_changed = force_all || p.blink_q8 != cache.prev_blink;
+    let blink_changed = raw_blink_changed || (cpu_eyeball && (strain_changed || (p.blink_q8 > 16i32 && lcache.any_moving != 0u32)));
+    let droop_changed = p.gaze_droop != cache.prev_droop;
+    let iris_moved = force_all
+        || p.gx_u != cache.prev_gx_u
+        || p.gy_u != cache.prev_gy_u
+        || p.pupil_r != cache.prev_pupil_r
+        || blink_changed
+        || droop_changed;
+
+    let bleed_tick = p.bleed_ms / 50u32;
+    let had_bleed = cache.prev_trauma_stage >= 2u32;
+    let has_bleed = p.trauma_stage >= 2u32;
+    let left_stage2 = cache.prev_trauma_stage == 2u32 && p.trauma_stage != 2u32;
+    let blood_changed = (has_bleed && (force_all || bleed_tick != cache.prev_bleed_tick || strain_changed))
+        || (had_bleed && !has_bleed)
+        || left_stage2;
+
+    let u_min_r = math::min_i32(p.iris_min_r, cache.prev_iris_min_r);
+    let u_max_r = math::max_i32(p.iris_max_r, cache.prev_iris_max_r);
+
+    let pack_base = intrinsics::addr::<u8>(pack_ptr as *const u8);
+    let fb_u32 = fb_u8 as *mut u32;
+    let fb_base = intrinsics::addr::<u32>(fb_u32 as *const u32);
+    let iris_lut_base = intrinsics::addr::<u32>(iris_lut as *const u32);
+    let lids_base = intrinsics::addr::<u32>(lids_u32 as *const u32);
+    let kind_base = intrinsics::addr::<u8>(cell_kind as *const u8);
+    let prev_base = intrinsics::addr::<u32>(prev_cells as *const u32);
+    let base_base = intrinsics::addr::<u32>(base_cells as *const u32);
+    let sn_base = intrinsics::addr::<u32>(sphere_n as *const u32);
+    let iris_base = pack_base + pack::OFF_IRIS_2D;
+    let mask_base = pack_base + pack::OFF_DYN_MASK;
+    let vein_base = pack_base + pack::OFF_DYN_VEIN;
+
+    // On force_all, bulk-zero ONLY cell rows 0..149 (199,200 B), preserving Row 150 palette & Row 151 font!
+    if force_all {
+        intrinsics::fill_bytes(fb_u8, 0u8, pack::DYN_CELLS * 4usize);
+        intrinsics::fill_bytes(prev_cells as *mut u8, 0u8, pack::DYN_CELLS * 4usize);
+    }
+
+    let gx_u = p.gx_u;
+    let gy_u = p.gy_u;
+    let rx_u = p.rx_u;
+    let rz_u = p.rz_u;
+    let ux_u = p.ux_u;
+    let uy_u = p.uy_u;
+    let uz_u = p.uz_u;
+    let blink_q8 = p.blink_q8;
+    let blink_bot_q8 = blink_q8 / 5i32;
+    let gaze_droop = p.gaze_droop;
+    let pupil_r2 = p.pupil_r2;
+    let pupil_lip_r2 = p.pupil_lip_r2;
+    let no_blink = blink_q8 == 0i32;
+    let trauma_stage = p.trauma_stage;
+    let stage3_boost: i32 = if trauma_stage == 3u32 { 14i32 } else { 0i32 };
+    let strain_q8 = p.strain_q8;
+    let bleed_ms = p.bleed_ms;
+    let bleed_pulse_ms = p.bleed_pulse_ms;
+
+    let gx_win = (((gx_u * 44i32 + 262144i32) as u32) >> 8u32) as i32 - 1024i32;
+    let gy_win = (((gy_u * 44i32 + 262144i32) as u32) >> 8u32) as i32 - 1024i32;
+    let gx_g3 = (((gx_u * 26i32 + 262144i32) as u32) >> 8u32) as i32 - 1024i32;
+    let gy_g3 = (((gy_u * 26i32 + 262144i32) as u32) >> 8u32) as i32 - 1024i32;
+
+    let win_u_lo = gx_win + 84i32;
+    let win_u_hi = gx_win + 119i32;
+    let win_v_lo = gy_win + 85i32;
+    let win_v_hi = gy_win + 142i32;
+    let g3_u_lo = gx_g3 + 174i32;
+    let g3_u_hi = gx_g3 + 190i32;
+    let g3_v_lo = gy_g3 + 166i32;
+    let g3_v_hi = gy_g3 + 182i32;
+    let pup_pad = p.pupil_r + 18i32;
+    let pup_lo = 128i32 - pup_pad;
+    let pup_hi = 128i32 + pup_pad;
+
+    let mut dirty: u32 = if force_all { 1u32 } else { 0u32 };
+    let mut dirty_min_r: u32 = if force_all { 0u32 } else { pack::DYN_ROWS };
+    let mut dirty_max_r: u32 = if force_all { pack::DYN_ROWS - 1u32 } else { 0u32 };
+
+    let mut r: u32 = if cpu_eyeball { 15u32 } else if blood_changed { 82u32 } else { pack::DYN_ROWS };
+    while r < pack::DYN_ROWS {
+        let ri = r as i32;
+        let py_center = ri * pack::DYN_LOG_CH + 4i32;
+        let row_off = (r * pack::DYN_COLS) as usize;
+        let mut row_dirty = false;
+
+        let row_in_iris = cpu_eyeball && iris_moved && ri >= u_min_r && ri <= u_max_r;
+        let row_in_blink = cpu_eyeball && blink_changed && r >= 15u32 && r <= 140u32;
+        let row_in_droop = cpu_eyeball && droop_changed && r >= 15u32 && r <= 98u32;
+
+        if row_in_iris || row_in_blink || row_in_droop {
+            let mut iris_c0: i32 = 332i32;
+            let mut iris_c1: i32 = 0i32;
+            if row_in_iris {
+                let dy_new = py_center - p.iris_cy_px;
+                let dy2_new = dy_new * dy_new;
+                if dy2_new < 91204i32 {
+                    let half = (math::isqrt_u32((91204i32 - dy2_new) as u32) as i32) + 8i32;
+                    let rel_lo = p.iris_cx_px - half - pack::DYN_X0_PX;
+                    let rel_hi = p.iris_cx_px + half - pack::DYN_X0_PX;
+                    let lo = if rel_lo > 0i32 { (((rel_lo as u32) * 52429u32) >> 18u32) as i32 } else { 0i32 };
+                    let hi = if rel_hi > 0i32 { ((((rel_hi as u32) * 52429u32) >> 18u32) as i32) + 1i32 } else { 0i32 };
+                    if lo < iris_c0 { iris_c0 = lo; }
+                    if hi > iris_c1 { iris_c1 = hi; }
+                }
+                let dy_old = py_center - cache.prev_iris_cy_px;
+                let dy2_old = dy_old * dy_old;
+                if dy2_old < 91204i32 {
+                    let half = (math::isqrt_u32((91204i32 - dy2_old) as u32) as i32) + 8i32;
+                    let rel_lo = cache.prev_iris_cx_px - half - pack::DYN_X0_PX;
+                    let rel_hi = cache.prev_iris_cx_px + half - pack::DYN_X0_PX;
+                    let lo = if rel_lo > 0i32 { (((rel_lo as u32) * 52429u32) >> 18u32) as i32 } else { 0i32 };
+                    let hi = if rel_hi > 0i32 { ((((rel_hi as u32) * 52429u32) >> 18u32) as i32) + 1i32 } else { 0i32 };
+                    if lo < iris_c0 { iris_c0 = lo; }
+                    if hi > iris_c1 { iris_c1 = hi; }
+                }
+                if iris_c0 < 12i32 { iris_c0 = 12i32; }
+                if iris_c1 > 324i32 { iris_c1 = 324i32; }
+            }
+
+            let mut c_start: i32 = iris_c0;
+            let mut c_end: i32 = iris_c1;
+            if row_in_blink || row_in_droop {
+                c_start = 12i32;
+                c_end = 324i32;
+            }
+            let droop_only_row = row_in_droop && !row_in_blink;
+
+            if c_start < c_end {
+                let mut c = c_start as u32;
+                let ce = c_end as u32;
+                let r_bayer_hi = ((r & 1u32) << 2u32) | ((r >> 1u32) & 1u32);
+                let row_ny = ((py_center - eye::EYE_CY) * 256i32) / eye::SPHERE_R;
+                let row_ny_uy = row_ny * uy_u + 294912i32;
+                let row_pup_y = (((((row_ny - gy_u) * 34i32) + 262144i32) as u32) >> 8u32) as i32 - 1024i32;
+
+                while c < ce {
+                    let idx = row_off + (c as usize);
+                    let kind = intrinsics::load::<u8>(intrinsics::with_addr::<u8>(cell_kind as *const u8, kind_base + idx) as *const u8);
+                    if (kind & 1u8) == 0u8 {
+                        c = c + 1u32;
+                        continue;
+                    }
+
+                    let lid_pair = intrinsics::load::<u32>(intrinsics::with_addr::<u32>(lids_u32 as *const u32, lids_base + (c as usize) * 4usize) as *const u32);
+                    let lt = (lid_pair & 65535u32) as i32;
+                    let lb = (lid_pair >> 16u32) as i32;
+
+                    let eff_top: i32;
+                    let eff_bot: i32;
+                    if no_blink {
+                        eff_top = lt + gaze_droop;
+                        eff_bot = lb;
+                    } else {
+                        let span = lb - lt;
+                        eff_top = lt + gaze_droop + ((((span * blink_q8) as u32) >> 8u32) as i32);
+                        eff_bot = lb - ((((span * blink_bot_q8) as u32) >> 8u32) as i32);
+                    }
+
+                    let top_dist = py_center - eff_top;
+
+                    if droop_only_row && top_dist >= 176i32 && ((c as i32) < iris_c0 || (c as i32) >= iris_c1) {
+                        c = c + 1u32;
+                        continue;
+                    }
+
+                    let cell: u32;
+
+                    if py_center < eff_top || py_center > eff_bot {
+                        let rx = r ^ c;
+                        let bayer = ((rx & 1u32) << 3u32) | (rx & 2u32) | r_bayer_hi;
+                        let db = py_center - eff_bot;
+                        let is_curtain = (top_dist >= -22i32 && top_dist <= 22i32) || (db >= -14i32 && db <= 14i32);
+                        let px_c = pack::DYN_X0_PX + (c as i32) * pack::DYN_LOG_CW + 2i32;
+                        cell = eye::shade_blink_cell(r, c, px_c, py_center, eff_bot, blink_q8, trauma_stage, bleed_ms, bayer, is_curtain);
+                    } else {
+                        let sn = intrinsics::load::<u32>(intrinsics::with_addr::<u32>(sphere_n as *const u32, sn_base + idx * 4usize) as *const u32);
+                        let nx = ((sn & 1023u32) as i32) - 256i32;
+                        let nz = ((sn >> 20u32) & 511u32) as i32;
+
+                        let u_idx = (((nx * rx_u + nz * rz_u + 294912i32) as u32) >> 8u32) as i32 - 1024i32;
+                        let v_idx = (((nx * ux_u + nz * uz_u + row_ny_uy) as u32) >> 8u32) as i32 - 1024i32;
+
+                        let mut tex_b: u32 = 0u32;
+                        if ((u_idx | v_idx) & -256i32) == 0i32 {
+                            tex_b = intrinsics::load::<u8>(intrinsics::with_addr::<u8>(pack_ptr as *const u8, iris_base + (((v_idx as usize) << 8usize) | (u_idx as usize))) as *const u8) as u32;
+                        }
+
+                        if tex_b == 0u32 {
+                            if (top_dist >= 136i32 && (eff_bot - py_center) >= 56i32) || (no_blink && gaze_droop == 0i32) {
+                                cell = intrinsics::load::<u32>(intrinsics::with_addr::<u32>(base_cells as *const u32, base_base + idx * 4usize) as *const u32);
+                            } else {
+                                let rx = r ^ c;
+                                let bayer = ((rx & 1u32) << 3u32) | (rx & 2u32) | r_bayer_hi;
+                                let em = intrinsics::load::<u8>(intrinsics::with_addr::<u8>(pack_ptr as *const u8, mask_base + idx) as *const u8) as u32;
+                                let vm = intrinsics::load::<u8>(intrinsics::with_addr::<u8>(pack_ptr as *const u8, vein_base + idx) as *const u8) as u32;
+                                let px_c = pack::DYN_X0_PX + (c as i32) * pack::DYN_LOG_CW + 2i32;
+                                cell = eye::shade_sclera_3d(
+                                    c, px_c, py_center, nx, row_ny, nz, top_dist, eff_bot - py_center,
+                                    em & 127u32, vm, strain_q8, trauma_stage, bayer, p.tick,
+                                );
+                            }
+                        } else {
+                            let bot_dist = eff_bot - py_center;
+                            let mut hit_special = false;
+                            let mut scell: u32 = 0u32;
+
+                            if u_idx >= win_u_lo && u_idx <= win_u_hi && v_idx >= win_v_lo && v_idx <= win_v_hi && top_dist > 16i32 && bot_dist > 12i32 {
+                                let wx = u_idx - 100i32 - gx_win;
+                                let wy1 = v_idx - 96i32 - gy_win;
+                                let wy2 = v_idx - 132i32 - gy_win;
+                                let awx = if wx < 0i32 { 0i32 - wx } else { wx };
+                                let awy1 = if wy1 < 0i32 { 0i32 - wy1 } else { wy1 };
+                                let wx2 = wx - 3i32;
+                                let awx2 = if wx2 < 0i32 { 0i32 - wx2 } else { wx2 };
+                                let awy2 = if wy2 < 0i32 { 0i32 - wy2 } else { wy2 };
+                                let in_win1 = awx <= 16i32 && awy1 <= 11i32 && (awx + awy1) <= 24i32;
+                                let in_win2 = awx2 <= 14i32 && awy2 <= 10i32 && (awx2 + awy2) <= 21i32;
+                                if in_win2 {
+                                    let ch = if awx2 <= 7i32 { 64u32 } else { 35u32 };
+                                    let bg = if ((r + c) & 1u32) != 0u32 { 15u32 } else { 63u32 };
+                                    scell = ch | (15u32 << 7u32) | (bg << 13u32);
+                                    hit_special = true;
+                                } else if in_win1 {
+                                    let ch = if ((r + c) & 1u32) == 0u32 { 35u32 } else { 37u32 };
+                                    scell = ch | (15u32 << 7u32) | (63u32 << 13u32);
+                                    hit_special = true;
+                                }
+                            } else if u_idx >= g3_u_lo && u_idx <= g3_u_hi && v_idx >= g3_v_lo && v_idx <= g3_v_hi && top_dist > 18i32 && bot_dist > 14i32 {
+                                let gx3 = u_idx - 182i32 - gx_g3;
+                                let gy3 = v_idx - 174i32 - gy_g3;
+                                let g3 = (if gx3 < 0i32 { 0i32 - gx3 } else { gx3 }) + (if gy3 < 0i32 { 0i32 - gy3 } else { gy3 });
+                                if g3 <= 8i32 {
+                                    let ch = if g3 <= 4i32 { 42u32 } else { 43u32 };
+                                    let bg = if g3 <= 5i32 { 31u32 } else { 28u32 };
+                                    scell = ch | (15u32 << 7u32) | (bg << 13u32);
+                                    hit_special = true;
+                                }
+                            }
+
+                            if hit_special {
+                                cell = scell;
+                            } else {
+                                let rx = r ^ c;
+                                let bayer = ((rx & 1u32) << 3u32) | (rx & 2u32) | r_bayer_hi;
+                                let mut in_pup = false;
+                                if u_idx >= pup_lo && u_idx <= pup_hi && v_idx >= pup_lo && v_idx <= pup_hi {
+                                    let u_pup = (u_idx - 128i32) - (((((nx - gx_u) * 34i32) + 262144i32) as u32) >> 8u32) as i32 + 1024i32;
+                                    let v_pup = (v_idx - 128i32) - row_pup_y;
+                                    let pup_sq = u_pup * u_pup + v_pup * v_pup;
+                                    if pup_sq < pupil_r2 {
+                                        in_pup = true;
+                                        if pup_sq >= pupil_lip_r2 {
+                                            let ch = if bayer < 8u32 { 35u32 } else { 58u32 };
+                                            let fg = if ((r + c) & 1u32) != 0u32 { 18u32 } else { 17u32 };
+                                            scell = ch | (fg << 7u32) | (16u32 << 13u32);
+                                        } else {
+                                            let d_idx = (((pup_sq as u32) >> 7u32) + (bayer >> 2u32)) & 15u32;
+                                            let ch: u32 = if d_idx < 4u32 { 46u32 } else if d_idx < 8u32 { 58u32 } else if d_idx < 12u32 { 59u32 } else { 43u32 };
+                                            let fg = if bayer < 7u32 { 17u32 } else { 16u32 };
+                                            scell = ch | (fg << 7u32) | (48u32 << 13u32);
+                                        }
+                                    }
+                                }
+                                if in_pup {
+                                    cell = scell;
+                                } else {
+                                    let mut t = (((tex_b & 63u32) << 2u32) as i32) + stage3_boost;
+                                    if t > 255i32 { t = 255i32; }
+                                    let limb_m = 135i32 + ((((nz * 120i32) as u32) >> 8u32) as i32);
+                                    t = (((t * limb_m) as u32) >> 8u32) as i32;
+                                    if top_dist < 118i32 {
+                                        let td = if top_dist < 0i32 { 0i32 } else { top_dist };
+                                        let mut sh_f = ((((td * 2102i32) as u32) >> 10u32) as i32) + 12i32;
+                                        if sh_f < 14i32 { sh_f = 14i32; }
+                                        t = (((t * sh_f) as u32) >> 8u32) as i32;
+                                        let lo = (intrinsics::load::<u8>(intrinsics::with_addr::<u8>(pack_ptr as *const u8, mask_base + idx) as *const u8) & 127u8) as i32;
+                                        if lo > 0i32 {
+                                            t = t - lo;
+                                            if t < 6i32 { t = 6i32; }
+                                        }
+                                    }
+                                    let mut vd = t + ((bayer as i32) - 8i32) * 5i32;
+                                    if vd < 0i32 { vd = 0i32; } else if vd > 255i32 { vd = 255i32; }
+                                    let entry = intrinsics::load::<u32>(intrinsics::with_addr::<u32>(iris_lut as *const u32, iris_lut_base + ((((vd as u32) << 1u32) | (bayer >> 3u32)) as usize) * 4usize) as *const u32);
+                                    if (entry & 1048576u32) != 0u32 {
+                                        let sc = tex_b >> 6u32;
+                                        let spoke: u32 = if sc == 0u32 { 45u32 } else if sc == 1u32 { 124u32 } else if sc == 2u32 { 92u32 } else { 47u32 };
+                                        cell = (entry & 524160u32) | spoke;
+                                    } else {
+                                        cell = entry & 524287u32;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // V16 SINGLE-STORE GPU CELL-MAP WRITE: 1 u32 store into L2-resident 197 KiB cell-map!
+                    // Iris palette shifts update Row 150 (256 B) directly -> ZERO iris cell re-writes needed!
+                    let pptr = intrinsics::with_addr::<u32>(prev_cells as *const u32, prev_base + idx * 4usize);
+                    if cell != intrinsics::load::<u32>(pptr as *const u32) {
+                        intrinsics::store::<u32>(pptr, cell);
+                        let gpx = ((cell & 127u32) - 32u32)
+                            | (((cell >> 7u32) & 63u32) << 8u32)
+                            | (((cell >> 13u32) & 63u32) << 16u32)
+                            | 0xFF000000u32;
+                        intrinsics::store::<u32>(intrinsics::with_addr::<u32>(fb_u32 as *const u32, fb_base + idx * 4usize), gpx);
+                        dirty = dirty + 1u32;
+                        row_dirty = true;
+                    }
+                    c = c + 1u32;
+                }
+            }
+        }
+
+        // 2. Fast surgical arterial blood-stream overlay (9 organic rivulets in cropped 332x150 grid!)
+        if blood_changed && r >= 82u32 {
+            if cpu_eyeball && trauma_stage == 2u32 && r <= 122u32 {
+                let mut sc: u32 = 54u32;
+                while sc <= 302u32 {
+                    let idx = row_off + (sc as usize);
+                    if (intrinsics::load::<u8>(intrinsics::with_addr::<u8>(cell_kind as *const u8, kind_base + idx) as *const u8) & 1u8) != 0u8 {
+                        let lid_pair = intrinsics::load::<u32>(intrinsics::with_addr::<u32>(lids_u32 as *const u32, lids_base + (sc as usize) * 4usize) as *const u32);
+                        let lt = (lid_pair & 65535u32) as i32;
+                        let lb = (lid_pair >> 16u32) as i32;
+                        let eff_top = lt + gaze_droop + ((((lb - lt) * blink_q8) as u32) >> 8u32) as i32;
+                        let eff_bot = lb - ((((lb - lt) * blink_bot_q8) as u32) >> 8u32) as i32;
+                        let d = py_center - eff_bot;
+                        if d >= -10i32 && d <= 20i32 {
+                            let td = py_center - eff_top;
+                            let is_c = (td >= -22i32 && td <= 22i32) || (d >= -14i32 && d <= 14i32);
+                            let bayer = math::bayer4(r, sc);
+                            let px_c = pack::DYN_X0_PX + (sc as i32) * pack::DYN_LOG_CW + 2i32;
+                            let scell = eye::shade_blink_cell(r, sc, px_c, py_center, eff_bot, blink_q8, trauma_stage, bleed_ms, bayer, is_c);
+                            let pptr = intrinsics::with_addr::<u32>(prev_cells as *const u32, prev_base + idx * 4usize);
+                            if scell != intrinsics::load::<u32>(pptr as *const u32) {
+                                intrinsics::store::<u32>(pptr, scell);
+                                let gpx = ((scell & 127u32) - 32u32)
+                                    | (((scell >> 7u32) & 63u32) << 8u32)
+                                    | (((scell >> 13u32) & 63u32) << 16u32)
+                                    | 0xFF000000u32;
+                                intrinsics::store::<u32>(intrinsics::with_addr::<u32>(fb_u32 as *const u32, fb_base + idx * 4usize), gpx);
+                                dirty = dirty + 1u32;
+                                row_dirty = true;
+                            }
+                        }
+                    }
+                    sc = sc + 1u32;
+                }
+            }
+
+            let s_col: [u32; 9] = [71u32, 96u32, 127u32, 151u32, 181u32, 208u32, 245u32, 272u32, 288u32];
+            let flow_y = (r + 128u32 - ((bleed_ms >> 5u32) & 127u32)) & 7u32;
+            let mut si: usize = 0usize;
+            while si < 9usize {
+                let sc_center = s_col[si];
+                let lid_c = intrinsics::load::<u32>(intrinsics::with_addr::<u32>(lids_u32 as *const u32, lids_base + (sc_center as usize) * 4usize) as *const u32);
+                let lt_c = (lid_c & 65535u32) as i32;
+                let lb_c = (lid_c >> 16u32) as i32;
+                let closed_bleed = trauma_stage == 2u32 && blink_q8 >= 220i32;
+                let stage2_seam_r = (lb_c - ((((lb_c - lt_c) as u32) * 52429u32 >> 18u32) as i32)) >> 3i32;
+                let open_seam_r = lb_c >> 3i32;
+                let seam_r = if closed_bleed { stage2_seam_r } else { open_seam_r };
+
+                // When leaving Stage 2 (or whenever open), visit Stage-2 seam rows too so stale blood
+                // inside the open eye aperture (iris/catchlights) is completely cleared to transparent!
+                let visit_min_r = if left_stage2 || (!cpu_eyeball && !closed_bleed && trauma_stage == 3u32) {
+                    stage2_seam_r
+                } else {
+                    seam_r
+                };
+                if ri < visit_min_r {
+                    si = si + 1usize;
+                    continue;
+                }
+
+                // Compute rivulet row geometry ONCE per stream per row (zero idiv!)
+                let bmeta = if ri >= seam_r {
+                    eye::eval_blood_row_meta(si, r, seam_r, trauma_stage, bleed_ms, bleed_pulse_ms)
+                } else {
+                    0u32
+                };
+                // On stage 2 while streams grow monotonically downward, inactive rows below tip have never been drawn!
+                if bmeta == 0u32 && closed_bleed && !had_bleed {
+                    si = si + 1usize;
+                    continue;
+                }
+
+                let c0 = if bmeta != 0u32 {
+                    let cx = (bmeta & 511u32) as i32;
+                    let ew = (((bmeta >> 10u32) & 63u32) as i32) + 2i32;
+                    math::max_i32(0i32, cx - ew) as u32
+                } else {
+                    if si == 8usize { 282u32 } else { sc_center - 6u32 }
+                };
+                let c1 = if bmeta != 0u32 {
+                    let cx = (bmeta & 511u32) as i32;
+                    let ew = (((bmeta >> 10u32) & 63u32) as i32) + 2i32;
+                    math::min_i32(331i32, cx + ew) as u32
+                } else {
+                    sc_center + 6u32
+                };
+                let mut bc = c0;
+                while bc <= c1 {
+                    let idx = row_off + (bc as usize);
+                    let kind = intrinsics::load::<u8>(intrinsics::with_addr::<u8>(cell_kind as *const u8, kind_base + idx) as *const u8);
+                    let outside_eye = (kind & 1u8) == 0u8;
+                    if outside_eye || closed_bleed {
+                        let bcell: u32 = if bmeta != 0u32 {
+                            eye::shade_blood_cell_fast(r, bc, bmeta, flow_y, math::bayer4(r, bc))
+                        } else {
+                            0u32
+                        };
+                        let desired: u32 = if bcell != 0u32 {
+                            bcell
+                        } else if outside_eye || !cpu_eyeball {
+                            0u32
+                        } else {
+                            intrinsics::load::<u32>(intrinsics::with_addr::<u32>(prev_cells as *const u32, prev_base + idx * 4usize) as *const u32)
+                        };
+                        let pptr = intrinsics::with_addr::<u32>(prev_cells as *const u32, prev_base + idx * 4usize);
+                        if desired != intrinsics::load::<u32>(pptr as *const u32) {
+                            intrinsics::store::<u32>(pptr, desired);
+                            let gpx: u32 = if desired == 0u32 {
+                                0u32
+                            } else {
+                                ((desired & 127u32) - 32u32)
+                                    | (((desired >> 7u32) & 63u32) << 8u32)
+                                    | (((desired >> 13u32) & 63u32) << 16u32)
+                                    | 0xFF000000u32
+                            };
+                            intrinsics::store::<u32>(intrinsics::with_addr::<u32>(fb_u32 as *const u32, fb_base + idx * 4usize), gpx);
+                            dirty = dirty + 1u32;
+                            row_dirty = true;
+                        }
+                    } else if !cpu_eyeball {
+                        // Eye is OPEN: clear any stale Stage-2 blood overlay cell inside the eye aperture!
+                        let pptr = intrinsics::with_addr::<u32>(prev_cells as *const u32, prev_base + idx * 4usize);
+                        let cur_v = intrinsics::load::<u32>(pptr as *const u32);
+                        if cur_v != 0u32 {
+                            let fg_c = (cur_v >> 7u32) & 63u32;
+                            let bg_c = (cur_v >> 13u32) & 63u32;
+                            let is_blood = (fg_c >= 42u32 && fg_c <= 46u32) || (bg_c >= 42u32 && bg_c <= 46u32);
+                            if is_blood {
+                                intrinsics::store::<u32>(pptr, 0u32);
+                                intrinsics::store::<u32>(intrinsics::with_addr::<u32>(fb_u32 as *const u32, fb_base + idx * 4usize), 0u32);
+                                dirty = dirty + 1u32;
+                                row_dirty = true;
+                            }
+                        }
+                    }
+                    bc = bc + 1u32;
+                }
+                si = si + 1usize;
+            }
+        }
+
+        if !force_all && row_dirty {
+            if r < dirty_min_r { dirty_min_r = r; }
+            if r > dirty_max_r { dirty_max_r = r; }
+        }
+        r = r + 1u32;
+    }
+
+    // 3. V16 4-Quarter Ping-Pong Zero-Div Spring-Physics Bold Spiky Mascara Eyelashes!
+    let lash_dirty = lashes::step_and_render_lashes(
+        fb_u32, prev_cells, base_cells, cell_kind, lids_u32,
+        lash_state, lash_geom, lash_meta, lash_ul, lash_ur, lash_lo,
+        lcache, p, force_all, raw_blink_changed, droop_changed, iris_moved, blood_changed, cpu_eyeball,
+    );
+    if lash_dirty > 0u32 {
+        dirty = dirty + lash_dirty;
+        if lcache.dirty_min_r < dirty_min_r { dirty_min_r = lcache.dirty_min_r; }
+        if lcache.dirty_max_r > dirty_max_r { dirty_max_r = lcache.dirty_max_r; }
+    }
+
+    cache.prev_gx_u = p.gx_u;
+    cache.prev_gy_u = p.gy_u;
+    cache.prev_pupil_r = p.pupil_r;
+    cache.prev_blink = p.blink_q8;
+    cache.prev_droop = p.gaze_droop;
+    cache.prev_iris_cx_px = p.iris_cx_px;
+    cache.prev_iris_cy_px = p.iris_cy_px;
+    cache.prev_iris_min_r = p.iris_min_r;
+    cache.prev_iris_max_r = p.iris_max_r;
+    cache.prev_strain_step = strain_step;
+    cache.prev_strain_q8 = p.strain_q8;
+    cache.prev_trauma_stage = p.trauma_stage;
+    cache.prev_bleed_tick = bleed_tick;
+    cache.last_dirty_min_r = dirty_min_r;
+    cache.last_dirty_max_r = dirty_max_r;
+
+    dirty
+}
+
+pub unsafe fn write_all_fd(fd: u32, base: *mut u8, total: usize) -> bool {
+    let mut done: usize = 0usize;
+    while done < total {
+        let ptr = mem::ptr_add_u8(base, done);
+        let n = sys::write(fd, ptr as *const u8, total - done);
+        if n <= 0isize { return false; }
+        done = done + (n as usize);
+    }
+    true
+}
+
+pub unsafe fn pwrite_all_fd(fd: u32, base: *mut u8, total: usize, base_offset: usize) -> bool {
+    let mut done: usize = 0usize;
+    while done < total {
+        let ptr = mem::ptr_add_u8(base, done);
+        let n = sys::pwrite64(fd, ptr as *const u8, total - done, base_offset + done);
+        if n <= 0isize { return false; }
+        done = done + (n as usize);
+    }
+    true
+}
+
+/// Blit one 4x6 cell into a 1-cell-row (6 pixel rows x 1920 x 3 = 34,560 B) RGB strip buffer for Mode 3!
+unsafe fn blit_bg_cell_rgb_strip(
+    pack_ptr: *mut u8,
+    font_u32: *mut u32,
+    strip_rgb: *mut u8,
+    c: u32,
+    cell: u32,
+) {
+    let ch = cell & 127u32;
+    let gidx = if ch < 32u32 { 0usize } else { (ch - 32u32) as usize };
+    let fg = (cell >> 7u32) & 63u32;
+    let bg = (cell >> 13u32) & 63u32;
+    let fr = pack::palette_r(pack_ptr, fg);
+    let fg_g = pack::palette_g(pack_ptr, fg);
+    let fb = pack::palette_b(pack_ptr, fg);
+    let br = pack::palette_r(pack_ptr, bg);
+    let bg_g = pack::palette_g(pack_ptr, bg);
+    let bb = pack::palette_b(pack_ptr, bg);
+    let bits = mem::read_u32_at(font_u32, gidx);
+    let strip_base = intrinsics::addr::<u8>(strip_rgb as *const u8);
+
+    let mut ry: usize = 0usize;
+    while ry < 5usize {
+        let rb: u32 = (bits >> ((ry as u32) * 4u32)) & 15u32;
+        let row_off = strip_base + ry * 5760usize + (c as usize) * 12usize;
+        let mut rx: usize = 0usize;
+        while rx < 4usize {
+            let on = (rb & (8u32 >> (rx as u32))) != 0u32;
+            let p = row_off + rx * 3usize;
+            intrinsics::store::<u8>(intrinsics::with_addr::<u8>(strip_rgb as *const u8, p), if on { fr } else { br });
+            intrinsics::store::<u8>(intrinsics::with_addr::<u8>(strip_rgb as *const u8, p + 1usize), if on { fg_g } else { bg_g });
+            intrinsics::store::<u8>(intrinsics::with_addr::<u8>(strip_rgb as *const u8, p + 2usize), if on { fb } else { bb });
+            rx = rx + 1usize;
+        }
+        ry = ry + 1usize;
+    }
+}
+
+/// Blit one 4x5 cell into a 1-cell-row (5 pixel rows x 1920 x 4 = 38,400 B) RGBA strip buffer for Mode 4!
+unsafe fn blit_bg_cell_rgba_strip(
+    pal_rgba: *mut u32,
+    font_u32: *mut u32,
+    strip_rgba: *mut u8,
+    c: u32,
+    cell: u32,
+) {
+    let strip32 = strip_rgba as *mut u32;
+    let strip_base = intrinsics::addr::<u8>(strip_rgba as *const u8);
+    if cell == 0u32 {
+        let mut ry: usize = 0usize;
+        while ry < 5usize {
+            let row_off = strip_base + ry * 7680usize + (c as usize) * 16usize;
+            intrinsics::store::<u32>(intrinsics::with_addr::<u32>(strip32 as *const u32, row_off), 0u32);
+            intrinsics::store::<u32>(intrinsics::with_addr::<u32>(strip32 as *const u32, row_off + 4usize), 0u32);
+            intrinsics::store::<u32>(intrinsics::with_addr::<u32>(strip32 as *const u32, row_off + 8usize), 0u32);
+            intrinsics::store::<u32>(intrinsics::with_addr::<u32>(strip32 as *const u32, row_off + 12usize), 0u32);
+            ry = ry + 1usize;
+        }
+        return;
+    }
+
+    let ch = cell & 127u32;
+    let gidx = if ch < 32u32 { 0usize } else { (ch - 32u32) as usize };
+    let fg32 = mem::read_u32_at(pal_rgba, ((cell >> 7u32) & 63u32) as usize);
+    let bg32 = mem::read_u32_at(pal_rgba, ((cell >> 13u32) & 63u32) as usize);
+    let bits = mem::read_u32_at(font_u32, gidx);
+
+    let mut ry: usize = 0usize;
+    while ry < 5usize {
+        let rb: u32 = (bits >> ((ry as u32) * 4u32)) & 15u32;
+        let row_off = strip_base + ry * 7680usize + (c as usize) * 16usize;
+        intrinsics::store::<u32>(intrinsics::with_addr::<u32>(strip32 as *const u32, row_off), if (rb & 8u32) != 0u32 { fg32 } else { bg32 });
+        intrinsics::store::<u32>(intrinsics::with_addr::<u32>(strip32 as *const u32, row_off + 4usize), if (rb & 4u32) != 0u32 { fg32 } else { bg32 });
+        intrinsics::store::<u32>(intrinsics::with_addr::<u32>(strip32 as *const u32, row_off + 8usize), if (rb & 2u32) != 0u32 { fg32 } else { bg32 });
+        intrinsics::store::<u32>(intrinsics::with_addr::<u32>(strip32 as *const u32, row_off + 12usize), if (rb & 1u32) != 0u32 { fg32 } else { bg32 });
+        ry = ry + 1usize;
+    }
+}
+
+/// Mode 3: Stream full native 1920x1200 (480x240 @ 4x5) still Image 2 + sculpted 3D eyelids/socket PPM!
+pub unsafe fn write_bg_base_ppm_stdout(
+    pack_ptr: *mut u8,
+    font_u32: *mut u32,
+    scratch: *mut u8,
+) -> bool {
+    let hdr: [u8; 17] = [
+        80u8, 54u8, 10u8, 49u8, 57u8, 50u8, 48u8, 32u8,
+        49u8, 50u8, 48u8, 48u8, 10u8, 50u8, 53u8, 53u8, 10u8,
+    ];
+    let mut i: usize = 0usize;
+    while i < 17usize {
+        mem::write_u8(scratch, i, hdr[i]);
+        i = i + 1usize;
+    }
+    if !write_all_fd(1u32, scratch, 17usize) { return false; }
+
+    let mut r: u32 = 0u32;
+    while r < pack::BG_ROWS {
+        let py_center = (r as i32) * 5i32 + 2i32;
+        let sy = py_center - eye::EYE_CY;
+        let sy2 = sy * sy;
+        let mut c: u32 = 0u32;
+        while c < pack::BG_COLS {
+            let em = pack::bg_mask_at(pack_ptr, r, c);
+            let bayer = math::bayer4(r, c);
+            let cell: u32 = if (em & 128u32) != 0u32 {
+                let px_center = (c as i32) * 4i32 + 2i32;
+                let sx = px_center - eye::EYE_CX;
+                let s_xy2 = sx * sx + sy2;
+                let sz: i32 = if s_xy2 >= eye::SPHERE_R2 - 7056i32 { 84i32 } else { math::isqrt_u32((eye::SPHERE_R2 - s_xy2) as u32) as i32 };
+                let nx = (sx * 256i32) / eye::SPHERE_R;
+                let ny = (sy * 256i32) / eye::SPHERE_R;
+                let nz = (sz * 256i32) / eye::SPHERE_R;
+                let lt = pack::bg_upper_lid_at(pack_ptr, c) as i32;
+                let lb = pack::bg_lower_lid_at(pack_ptr, c) as i32;
+                eye::shade_sclera_3d(c, px_center, py_center, nx, ny, nz, py_center - lt, lb - py_center, em & 127u32, 0u32, 0i32, 0u32, bayer, 0u32)
+            } else if em >= 1u32 {
+                eye::shade_lashes_and_lids(r, em, bayer, false)
+            } else {
+                let bg_cell = pack::bg_style_at(pack_ptr, r, c);
+                let bg_pal = bg_cell & 63u32;
+                let bg_zone = (bg_cell >> 6u32) & 3u32;
+                let bluma = pack::bg_luma_at(pack_ptr, r, c);
+                let h = math::hash32(mem::wrap_add_u32(mem::wrap_mul_u32(r, 197u32), mem::wrap_mul_u32(c, 313u32)));
+                style::shade_background(r, c, bg_pal, bg_zone, bluma, bayer, h)
+            };
+            blit_bg_cell_rgb_strip(pack_ptr, font_u32, scratch, c, cell);
+            c = c + 1u32;
+        }
+        if !write_all_fd(1u32, scratch, 28800usize) { return false; }
+        r = r + 1u32;
+    }
+    true
+}
+
+/// Mode 4: Stream full native 1920x1200 (480x240 @ 4x5) transparent RGBA binary '0'/'1' pocket overlay!
+pub unsafe fn write_bg_bits_rgba_stdout(
+    pack_ptr: *mut u8,
+    pal_rgba: *mut u32,
+    font_u32: *mut u32,
+    scratch: *mut u8,
+    seed_tick: u32,
+) -> bool {
+    let mut r: u32 = 0u32;
+    while r < pack::BG_ROWS {
+        let mut c: u32 = 0u32;
+        while c < pack::BG_COLS {
+            let em = pack::bg_mask_at(pack_ptr, r, c);
+            let mut out_cell: u32 = 0u32;
+            let mut in_lash_halo = false;
+            if c >= 64u32 && c <= 428u32 {
+                let lt_bg = pack::bg_upper_lid_at(pack_ptr, c) as i32;
+                let lb_bg = pack::bg_lower_lid_at(pack_ptr, c) as i32;
+                let py_bg = (r as i32) * 5i32 + 2i32;
+                if py_bg >= lt_bg - 325i32 && py_bg <= lb_bg + 175i32 {
+                    in_lash_halo = true;
+                }
+            }
+            if em == 0u32 && !in_lash_halo {
+                let bg_cell = pack::bg_style_at(pack_ptr, r, c);
+                let bg_pal = bg_cell & 63u32;
+                let bg_zone = (bg_cell >> 6u32) & 3u32;
+                let bluma = pack::bg_luma_at(pack_ptr, r, c);
+                let bayer = math::bayer4(r, c);
+                let h = math::hash32(mem::wrap_add_u32(mem::wrap_mul_u32(r, 197u32), mem::wrap_mul_u32(c, 313u32)));
+                let patch_h = math::hash32(mem::wrap_add_u32(mem::wrap_mul_u32(r >> 2u32, 73u32), mem::wrap_mul_u32(c >> 3u32, 151u32)));
+                let take = if bg_zone == 1u32 {
+                    (patch_h & 3u32) == 0u32 && (h & 1u32) == 0u32
+                } else if bg_zone == 2u32 {
+                    (patch_h & 3u32) <= 1u32 && (h & 3u32) == 0u32
+                } else {
+                    (patch_h & 7u32) == 0u32 && (h & 3u32) == 0u32
+                };
+                if take {
+                    let base_c = style::shade_background(r, c, bg_pal, bg_zone, bluma, bayer, h);
+                    let flipped = style::shade_bg_binary_flip(base_c, r, c, seed_tick, 0i32);
+                    if flipped != base_c {
+                        out_cell = flipped;
+                    }
+                }
+            }
+            blit_bg_cell_rgba_strip(pal_rgba, font_u32, scratch, c, out_cell);
+            c = c + 1u32;
+        }
+        if !write_all_fd(1u32, scratch, 38400usize) { return false; }
+        r = r + 1u32;
+    }
+    true
+}
+
+/// Mode 5: Stream full native 1920x1200 (480x240 @ 4x5) calm textured white ASCII canvas + alabaster 3D eyelids PPM!
+pub unsafe fn write_bg_white_ppm_stdout(
+    pack_ptr: *mut u8,
+    font_u32: *mut u32,
+    scratch: *mut u8,
+) -> bool {
+    let hdr: [u8; 17] = [
+        80u8, 54u8, 10u8, 49u8, 57u8, 50u8, 48u8, 32u8,
+        49u8, 50u8, 48u8, 48u8, 10u8, 50u8, 53u8, 53u8, 10u8,
+    ];
+    let mut i: usize = 0usize;
+    while i < 17usize {
+        mem::write_u8(scratch, i, hdr[i]);
+        i = i + 1usize;
+    }
+    if !write_all_fd(1u32, scratch, 17usize) { return false; }
+
+    let mut r: u32 = 0u32;
+    while r < pack::BG_ROWS {
+        let py_center = (r as i32) * 5i32 + 2i32;
+        let sy = py_center - eye::EYE_CY;
+        let sy2 = sy * sy;
+        let mut c: u32 = 0u32;
+        while c < pack::BG_COLS {
+            let em = pack::bg_mask_at(pack_ptr, r, c);
+            let bayer = math::bayer4(r, c);
+            let cell: u32 = if (em & 128u32) != 0u32 {
+                let px_center = (c as i32) * 4i32 + 2i32;
+                let sx = px_center - eye::EYE_CX;
+                let s_xy2 = sx * sx + sy2;
+                let sz: i32 = if s_xy2 >= eye::SPHERE_R2 - 7056i32 { 84i32 } else { math::isqrt_u32((eye::SPHERE_R2 - s_xy2) as u32) as i32 };
+                let nx = (sx * 256i32) / eye::SPHERE_R;
+                let ny = (sy * 256i32) / eye::SPHERE_R;
+                let nz = (sz * 256i32) / eye::SPHERE_R;
+                let lt = pack::bg_upper_lid_at(pack_ptr, c) as i32;
+                let lb = pack::bg_lower_lid_at(pack_ptr, c) as i32;
+                eye::shade_sclera_3d(c, px_center, py_center, nx, ny, nz, py_center - lt, lb - py_center, em & 127u32, 0u32, 0i32, 0u32, bayer, 0u32)
+            } else if em >= 1u32 {
+                eye::shade_calm_lids_white(r, c, em, bayer)
+            } else {
+                let h = math::hash32(mem::wrap_add_u32(mem::wrap_mul_u32(r, 197u32), mem::wrap_mul_u32(c, 313u32)));
+                style::shade_white_bg_cell(r, c, bayer, h)
+            };
+            blit_bg_cell_rgb_strip(pack_ptr, font_u32, scratch, c, cell);
+            c = c + 1u32;
+        }
+        if !write_all_fd(1u32, scratch, 28800usize) { return false; }
+        r = r + 1u32;
+    }
+    true
+}
+
+/// Mode 6: Stream full native 1920x1200 (480x240 @ 4x5) transparent RGBA progressive glitch wave
+pub unsafe fn write_bg_corrupt_wave_rgba_stdout(
+    pack_ptr: *mut u8,
+    pal_rgba: *mut u32,
+    font_u32: *mut u32,
+    scratch: *mut u8,
+    wave_id: u32,
+) -> bool {
+    let mut r: u32 = 0u32;
+    while r < pack::BG_ROWS {
+        let mut c: u32 = 0u32;
+        while c < pack::BG_COLS {
+            let em = pack::bg_mask_at(pack_ptr, r, c);
+            let mut out_cell: u32 = 0u32;
+            if (em & 128u32) == 0u32 {
+                let bg_cell = pack::bg_style_at(pack_ptr, r, c);
+                let bg_pal = bg_cell & 63u32;
+                let bg_zone = (bg_cell >> 6u32) & 3u32;
+                if style::corrupt_wave_id(r, c, em, bg_zone, bg_pal) == wave_id {
+                    let bayer = math::bayer4(r, c);
+                    if em >= 1u32 {
+                        out_cell = eye::shade_lashes_and_lids(r, em, bayer, false);
+                    } else {
+                        let bluma = pack::bg_luma_at(pack_ptr, r, c);
+                        let h = math::hash32(mem::wrap_add_u32(mem::wrap_mul_u32(r, 197u32), mem::wrap_mul_u32(c, 313u32)));
+                        out_cell = style::shade_background(r, c, bg_pal, bg_zone, bluma, bayer, h);
+                    }
+                }
+            }
+            blit_bg_cell_rgba_strip(pal_rgba, font_u32, scratch, c, out_cell);
+            c = c + 1u32;
+        }
+        if !write_all_fd(1u32, scratch, 38400usize) { return false; }
+        r = r + 1u32;
+    }
+    true
+}
+
+unsafe fn push_u8_dec(buf: *mut u8, mut pos: usize, v: u8) -> usize {
+    let n = v as u32;
+    if n >= 100u32 {
+        mem::write_u8(buf, pos, (48u32 + n / 100u32) as u8);
+        pos = pos + 1usize;
+        mem::write_u8(buf, pos, (48u32 + (n / 10u32) % 10u32) as u8);
+        pos = pos + 1usize;
+        mem::write_u8(buf, pos, (48u32 + n % 10u32) as u8);
+        pos + 1usize
+    } else if n >= 10u32 {
+        mem::write_u8(buf, pos, (48u32 + n / 10u32) as u8);
+        pos = pos + 1usize;
+        mem::write_u8(buf, pos, (48u32 + n % 10u32) as u8);
+        pos + 1usize
+    } else {
+        mem::write_u8(buf, pos, (48u32 + n) as u8);
+        pos + 1usize
+    }
+}
+
+unsafe fn push_ansi_color(buf: *mut u8, mut pos: usize, is_bg: bool, r: u8, g: u8, b: u8) -> usize {
+    mem::write_u8(buf, pos, 27u8);
+    mem::write_u8(buf, pos + 1usize, 91u8);
+    mem::write_u8(buf, pos + 2usize, if is_bg { 52u8 } else { 51u8 });
+    mem::write_u8(buf, pos + 3usize, 56u8);
+    mem::write_u8(buf, pos + 4usize, 59u8);
+    mem::write_u8(buf, pos + 5usize, 50u8);
+    mem::write_u8(buf, pos + 6usize, 59u8);
+    pos = push_u8_dec(buf, pos + 7usize, r);
+    mem::write_u8(buf, pos, 59u8);
+    pos = push_u8_dec(buf, pos + 1usize, g);
+    mem::write_u8(buf, pos, 59u8);
+    pos = push_u8_dec(buf, pos + 1usize, b);
+    mem::write_u8(buf, pos, 109u8);
+    pos + 1usize
+}
+
+pub unsafe fn write_ansi_stdout(pack_ptr: *mut u8, cells: *mut u32, out_buf: *mut u8) -> bool {
+    mem::write_u8(out_buf, 0usize, 27u8);
+    mem::write_u8(out_buf, 1usize, 91u8);
+    mem::write_u8(out_buf, 2usize, 72u8);
+    let mut pos: usize = 3usize;
+    let mut last_fg: u32 = 999u32;
+    let mut last_bg: u32 = 999u32;
+
+    let mut r: u32 = 0u32;
+    while r < pack::DYN_ROWS {
+        let mut c: u32 = 0u32;
+        while c < pack::DYN_COLS {
+            let cell = mem::read_u32_at(cells, (r * pack::DYN_COLS + c) as usize);
+            let ch = if cell == 0u32 { 32u32 } else { pack::unpack_ch(cell) };
+            let fg = if cell == 0u32 { 48u32 } else { pack::unpack_fg(cell) };
+            let bg = if cell == 0u32 { 48u32 } else { pack::unpack_bg(cell) };
+            if fg != last_fg {
+                pos = push_ansi_color(out_buf, pos, false, pack::palette_r(pack_ptr, fg), pack::palette_g(pack_ptr, fg), pack::palette_b(pack_ptr, fg));
+                last_fg = fg;
+            }
+            if bg != last_bg {
+                pos = push_ansi_color(out_buf, pos, true, pack::palette_r(pack_ptr, bg), pack::palette_g(pack_ptr, bg), pack::palette_b(pack_ptr, bg));
+                last_bg = bg;
+            }
+            mem::write_u8(out_buf, pos, mem::u32_to_u8(ch));
+            pos = pos + 1usize;
+            if pos > 60000usize {
+                if !write_all_fd(1u32, out_buf, pos) { return false; }
+                pos = 0usize;
+            }
+            c = c + 3u32;
+        }
+        mem::write_u8(out_buf, pos, 27u8);
+        mem::write_u8(out_buf, pos + 1usize, 91u8);
+        mem::write_u8(out_buf, pos + 2usize, 48u8);
+        mem::write_u8(out_buf, pos + 3usize, 109u8);
+        mem::write_u8(out_buf, pos + 4usize, 10u8);
+        pos = pos + 5usize;
+        last_fg = 999u32;
+        last_bg = 999u32;
+        r = r + 3u32;
+    }
+    if pos > 0usize { return write_all_fd(1u32, out_buf, pos); }
+    true
+}

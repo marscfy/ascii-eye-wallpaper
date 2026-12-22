@@ -1,0 +1,8 @@
+build/
+rattle-src/
+__pycache__/
+*.pyc
+*.pyo
+*.zip
+.DS_Store
+Thumbs.db

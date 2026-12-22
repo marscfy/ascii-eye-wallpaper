@@ -1,0 +1,14 @@
+{
+  "AppVersion": "2.1.0.0",
+  "Title": "ASCII Eye Live Wallpaper",
+  "Thumbnail": "preview.png",
+  "Preview": "preview.png",
+  "Desc": "60 FPS 3D cursor-tracking micro-ASCII eye with 64 interactive spring eyelashes, autonomous border-inward nanobot swarm, and progressive click trauma.",
+  "Author": "marscfy",
+  "License": "MIT",
+  "Contact": "https://github.com/marscfy/ascii-eye-wallpaper",
+  "Type": 1,
+  "FileName": "index.html",
+  "Arguments": null,
+  "IsAbsolutePath": false
+}

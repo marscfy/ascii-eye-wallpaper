@@ -1,0 +1,8 @@
+{
+    "uuid": "ascii-eye-wallpaper@rattle",
+    "name": "ASCII Eye Live Wallpaper (Rattle)",
+    "description": "60 FPS 3D cursor-tracking micro-ASCII eye live wallpaper with interactive spring eyelashes, autonomous nanobot swarm, and progressive click trauma.",
+    "shell-version": ["46", "47", "48", "49", "50", "51"],
+    "version": 1,
+    "version-name": "1.0.0"
+}

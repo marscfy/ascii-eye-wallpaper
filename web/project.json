@@ -1,0 +1,35 @@
+{
+  "title": "ASCII Eye Live Wallpaper",
+  "description": "60 FPS 3D cursor-tracking micro-ASCII eye with 64 interactive spring eyelashes, autonomous border-inward nanobot swarm, and progressive click trauma.",
+  "file": "index.html",
+  "preview": "preview.png",
+  "type": "web",
+  "general": {
+    "properties": {
+      "parallax": {
+        "order": 1,
+        "text": "Gyro Parallax Strength",
+        "type": "slider",
+        "min": 0,
+        "max": 100,
+        "value": 65
+      },
+      "clicktrauma": {
+        "order": 2,
+        "text": "Interactive Click Trauma & Nanobots",
+        "type": "bool",
+        "value": true
+      },
+      "startstage": {
+        "order": 3,
+        "text": "Default Visual Mode",
+        "type": "combo",
+        "value": "calm",
+        "options": [
+          { "label": "Calm White (Interactive)", "value": "calm" },
+          { "label": "Full Glitch (Bloody Eye)", "value": "glitch" }
+        ]
+      }
+    }
+  }
+}

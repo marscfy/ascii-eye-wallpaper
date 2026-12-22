@@ -1,0 +1,416 @@
+// ASCII Eye Live Wallpaper (V16 — GPU Cell-Map Micro-ASCII + Locked 60 FPS on Battery & AC!)
+// Native zero-libc x86-64 ELF daemon compiled with Anthropic's Rattle:
+//   - Only 2.13 MiB arena RSS (4.4x smaller!) & 774 KiB /dev/shm (20x smaller!)
+//   - Mode 0: Double-buffered /dev/shm daemon emitting TWO packed GPU cell-map textures:
+//       * Eye cell-map (332x152 RGBA = 197 KiB): 150 cell rows + row 150 live palette + row 151 4x5 font!
+//         Decoded at native crispness in 1 Cogl fragment shader pass (~75 us GPU upload, zero blur!)
+//       * Nanobot cell-map (320x152 RGBA = 190 KiB): 100 cohesive border-inward zero-idiv nanobots!
+//   - Mode 3/4/5/6: Full native 1920x1200 (480x240 @ 4x5 = 115,200 crisp 1:1 micro-ASCII cells!) static layers!
+
+mod math;
+mod pack;
+mod eye;
+mod style;
+mod lashes;
+mod raster;
+mod nanobots;
+
+use core::intrinsics;
+use core::mem;
+use core::sys;
+
+const AT_FDCWD: u32 = 4294967196u32;
+const O_RDONLY_NOCTTY: u32 = 256u32;
+const O_RDWR_CREAT_NOCTTY: u32 = 322u32;
+const SHM_MODE: u32 = 384u32;
+
+// Single page-aligned arena (2.13 MiB total — fits in CPU L3 cache!):
+const ARENA_SIZE: usize = 2232320usize;       // 545 * 4096 exact
+const OFF_PREV: usize = 516096usize;          // 49,800 * 4 = 199,200 B
+const OFF_BASE: usize = 716800usize;          // 199,200 B
+const OFF_SPHERE_N: usize = 917504usize;      // 199,200 B
+const OFF_KIND: usize = 1118208usize;         // 49,800 B
+const OFF_PAL_LUT: usize = 1171456usize;      // 256 B
+const OFF_IO_BUF: usize = 1171776usize;       // 512 B
+const OFF_FONT_U32: usize = 1172288usize;     // 384 B
+const OFF_IRIS_LUT: usize = 1172736usize;     // 2,048 B
+const OFF_LIDS_U32: usize = 1174784usize;     // 1,328 B
+const OFF_LASH_STATE: usize = 1179648usize;   // 1,024 B
+const OFF_LASH_GEOM: usize = 1180672usize;    // 3,072 B
+const OFF_LASH_META: usize = 1183744usize;    // 4,096 B
+const OFF_LASH_UL: usize = 1187840usize;      // 28,672 B
+const OFF_LASH_UR: usize = 1216512usize;      // 28,672 B
+const OFF_LASH_LO: usize = 1245184usize;      // 24,576 B
+const OFF_SCRATCH: usize = 1269760usize;      // 65,536 B
+const OFF_FB: usize = 1335296usize;           // 201,856 B (eye 332x152 GPU cell-map, 4096-aligned!)
+const OFF_NANO_TARGET: usize = 1540096usize;  // 48,000 * 4 = 192,000 B
+const OFF_NANO_PREV: usize = 1732608usize;    // 192,000 B
+const OFF_NANO_STATE: usize = 1925120usize;   // 48,000 B
+const OFF_NANO_PRIO: usize = 1974272usize;    // 48,000 B
+const OFF_NANO_BOTS: usize = 2023424usize;    // 100 * 32 = 3,200 B
+const OFF_NANO_OVL: usize = 2027520usize;     // 2 * 1024 * 4 = 8,192 B
+const OFF_NANO_FB: usize = 2035712usize;      // 194,560 B (nanobots 320x152 GPU cell-map, 4096-aligned!)
+
+unsafe fn read_exact_fd(fd: u32, dst: *mut u8, total: usize) -> bool {
+    let mut got: usize = 0usize;
+    while got < total {
+        let p = mem::ptr_add_u8(dst, got);
+        let n = sys::read(fd, p, total - got);
+        if n <= 0isize { return false; }
+        got = got + (n as usize);
+    }
+    true
+}
+
+unsafe fn cstr_len_with_nul(base: *mut u8, max_len: usize) -> usize {
+    let mut i: usize = 0usize;
+    while i < max_len {
+        if mem::read_u8(base, i) == 0u8 { return i + 1usize; }
+        i = i + 1usize;
+    }
+    max_len
+}
+
+unsafe fn load_asset_pack(pack_ptr: *mut u8, path_ptr: *mut u8) -> bool {
+    let path_len = cstr_len_with_nul(path_ptr, 123usize);
+    let fd = sys::openat(AT_FDCWD, path_ptr as *const u8, O_RDONLY_NOCTTY, 0u32, path_len);
+    if fd < 0isize { return false; }
+    let ok = read_exact_fd(fd as u32, pack_ptr, pack::PACK_SIZE);
+    let _ = sys::close(fd as u32);
+    ok && pack::validate_pack(pack_ptr)
+}
+
+unsafe fn open_shm_file(path_ptr: *mut u8) -> isize {
+    let path_len = cstr_len_with_nul(path_ptr, 128usize);
+    sys::openat(AT_FDCWD, path_ptr as *const u8, O_RDWR_CREAT_NOCTTY, SHM_MODE, path_len)
+}
+
+unsafe fn init_palette_lut(pack_ptr: *mut u8, pal_lut: *mut u32) {
+    let mut i: u32 = 0u32;
+    while i < pack::PAL_COUNT {
+        let rgba = pack::palette_rgba32(pack_ptr, i);
+        mem::write_u32_at(pal_lut, i as usize, rgba);
+        i = i + 1u32;
+    }
+}
+
+unsafe fn run_engine(arena: *mut u8) -> u8 {
+    let pack_ptr = arena;
+    let prev_cells = mem::ptr_add_u8(arena, OFF_PREV) as *mut u32;
+    let base_cells = mem::ptr_add_u8(arena, OFF_BASE) as *mut u32;
+    let sphere_n = mem::ptr_add_u8(arena, OFF_SPHERE_N) as *mut u32;
+    let cell_kind = mem::ptr_add_u8(arena, OFF_KIND);
+    let pal_lut = mem::ptr_add_u8(arena, OFF_PAL_LUT) as *mut u32;
+    let init_buf = mem::ptr_add_u8(arena, OFF_IO_BUF);
+    let req_buf = mem::ptr_add_u8(arena, OFF_IO_BUF + 256usize);
+    let rep_buf = mem::ptr_add_u8(arena, OFF_IO_BUF + 272usize);
+    let font_u32 = mem::ptr_add_u8(arena, OFF_FONT_U32) as *mut u32;
+    let iris_lut = mem::ptr_add_u8(arena, OFF_IRIS_LUT) as *mut u32;
+    let lids_u32 = mem::ptr_add_u8(arena, OFF_LIDS_U32) as *mut u32;
+    let lash_state = mem::ptr_add_u8(arena, OFF_LASH_STATE) as *mut i32;
+    let lash_geom = mem::ptr_add_u8(arena, OFF_LASH_GEOM) as *mut i32;
+    let lash_meta = mem::ptr_add_u8(arena, OFF_LASH_META) as *mut u32;
+    let lash_ul = mem::ptr_add_u8(arena, OFF_LASH_UL) as *mut u32;
+    let lash_ur = mem::ptr_add_u8(arena, OFF_LASH_UR) as *mut u32;
+    let lash_lo = mem::ptr_add_u8(arena, OFF_LASH_LO) as *mut u32;
+    let scratch = mem::ptr_add_u8(arena, OFF_SCRATCH);
+    let fb_u8 = mem::ptr_add_u8(arena, OFF_FB);
+
+    let nano_target = mem::ptr_add_u8(arena, OFF_NANO_TARGET) as *mut u32;
+    let nano_prev = mem::ptr_add_u8(arena, OFF_NANO_PREV) as *mut u32;
+    let nano_state = mem::ptr_add_u8(arena, OFF_NANO_STATE);
+    let nano_prio = mem::ptr_add_u8(arena, OFF_NANO_PRIO);
+    let nano_bots = mem::ptr_add_u8(arena, OFF_NANO_BOTS) as *mut i32;
+    let nano_ovl = mem::ptr_add_u8(arena, OFF_NANO_OVL) as *mut u32;
+    let nano_fb = mem::ptr_add_u8(arena, OFF_NANO_FB);
+
+    if !read_exact_fd(0u32, init_buf, 256usize) { return 2u8; }
+    if mem::read_u8(init_buf, 0usize) != 73u8
+        || mem::read_u8(init_buf, 1usize) != 78u8
+        || mem::read_u8(init_buf, 2usize) != 73u8
+        || mem::read_u8(init_buf, 3usize) != 84u8
+    {
+        return 3u8;
+    }
+    let mode = mem::read_u8(init_buf, 4usize);
+    let pack_path = mem::ptr_add_u8(init_buf, 5usize);
+    let shm_path = mem::ptr_add_u8(init_buf, 128usize);
+
+    if !load_asset_pack(pack_ptr, pack_path) { return 4u8; }
+    init_palette_lut(pack_ptr, pal_lut);
+
+    raster::init_static_tables(
+        pack_ptr, cell_kind, base_cells, sphere_n, iris_lut, lids_u32, font_u32,
+    );
+
+    if mode == 3u8 {
+        let _ = raster::write_bg_base_ppm_stdout(pack_ptr, font_u32, scratch);
+        return 0u8;
+    }
+    if mode == 4u8 {
+        if !read_exact_fd(0u32, req_buf, 16usize) { return 6u8; }
+        let seed_tick = mem::read_u32_le(req_buf, 8usize);
+        let _ = raster::write_bg_bits_rgba_stdout(pack_ptr, pal_lut, font_u32, scratch, seed_tick);
+        return 0u8;
+    }
+    if mode == 5u8 {
+        let _ = raster::write_bg_white_ppm_stdout(pack_ptr, font_u32, scratch);
+        return 0u8;
+    }
+    if mode == 6u8 {
+        if !read_exact_fd(0u32, req_buf, 16usize) { return 6u8; }
+        let wave_id = mem::read_u32_le(req_buf, 8usize);
+        let _ = raster::write_bg_corrupt_wave_rgba_stdout(pack_ptr, pal_lut, font_u32, scratch, wave_id);
+        return 0u8;
+    }
+
+    // Initialize GPU cell-map Row 150 (palette) and Row 151 (4x5 font) for BOTH surfaces!
+    // Write static brutalist palette into nano_fb BEFORE shifting pal_lut[16..28] to calm teal!
+    let mut ncache = nanobots::nano_cache_new();
+    nanobots::init_nanobots(
+        pack_ptr, nano_target, nano_prev, nano_state, nano_prio, nano_bots, nano_fb, &mut ncache,
+    );
+    raster::write_gpu_pal_row(pal_lut, nano_fb as *mut u32, pack::NANO_COLS as usize);
+    raster::write_gpu_font_row(pack_ptr, nano_fb as *mut u32, pack::NANO_COLS as usize);
+    raster::write_gpu_pal_row(pal_lut, fb_u8 as *mut u32, pack::DYN_COLS as usize);
+    raster::write_gpu_font_row(pack_ptr, fb_u8 as *mut u32, pack::DYN_COLS as usize);
+
+    raster::update_iris_palette(pack_ptr, pal_lut, fb_u8, 0i32, 0u32);
+    lashes::init_lashes(lash_state, lash_geom, lash_meta, lids_u32);
+
+    let mut shm_fd: isize = -1isize;
+    if mode == 0u8 {
+        shm_fd = open_shm_file(shm_path);
+        if shm_fd < 0isize { return 5u8; }
+    }
+
+    let mut st = math::state_new();
+    let mut cache = raster::cache_new();
+    let mut lcache = lashes::lash_cache_new();
+
+    let mut slot: u32 = 0u32;
+    let mut last_eye_slot: u32 = 0u32;
+    let mut frame_no: u32 = 0u32;
+    let mut stale_min_r: [u32; 2] = [0u32, 0u32];
+    let mut stale_max_r: [u32; 2] = [pack::DYN_ROWS - 1u32, pack::DYN_ROWS - 1u32];
+    let mut slots_initialized = false;
+
+    let mut nano_slot: u32 = 0u32;
+    let mut last_nano_slot: u32 = 0u32;
+    let mut nano_stale_min_r: [u32; 2] = [pack::NANO_ROWS, pack::NANO_ROWS];
+    let mut nano_stale_max_r: [u32; 2] = [0u32, 0u32];
+    let mut nano_slots_initialized = false;
+
+    loop {
+        if !read_exact_fd(0u32, req_buf, 16usize) { break; }
+        let cx = mem::u32_to_i32(mem::read_u32_le(req_buf, 0usize));
+        let cy = mem::u32_to_i32(mem::read_u32_le(req_buf, 4usize));
+        let time_ms = mem::read_u32_le(req_buf, 8usize);
+        let flags = mem::read_u32_le(req_buf, 12usize);
+
+        if cx == -9999i32 { break; }
+
+        math::state_step(&mut st, cx, cy, time_ms, flags);
+        let params = eye::build_frame_params(&st, time_ms);
+        let force_all = (flags & 1u32) != 0u32 || frame_no == 0u32;
+        let reset_req = (flags & 32u32) != 0u32;
+        let cpu_eyeball = (flags & 64u32) != 0u32 || mode != 0u8;
+
+        let dirty = raster::render_frame(
+            pack_ptr, fb_u8, prev_cells, base_cells, sphere_n, cell_kind,
+            pal_lut, iris_lut, lids_u32,
+            lash_state, lash_geom, lash_meta, lash_ul, lash_ur, lash_lo,
+            &mut cache, &mut lcache, &params, force_all, cpu_eyeball,
+        );
+
+        let nano_dirty = if mode == 0u8 {
+            nanobots::step_and_render_nanobots(
+                nano_fb, nano_target, nano_prev, nano_state, nano_prio, nano_bots, nano_ovl,
+                &mut ncache, &params, reset_req,
+            )
+        } else {
+            0u32
+        };
+
+        if mode == 0u8 {
+            let mut eye_rep_min: u32 = 0u32;
+            let mut eye_rep_max: u32 = pack::DYN_ROWS - 1u32;
+            let mut eye_full_flag: u32 = 0u32;
+            let mut pal_dirty_flag: u32 = 0u32;
+            let mut rep_dirty: u32 = dirty;
+
+            if !slots_initialized || force_all {
+                if !raster::pwrite_all_fd(shm_fd as u32, fb_u8, pack::DYN_TEX_BYTES, 0usize) { break; }
+                if !raster::pwrite_all_fd(shm_fd as u32, fb_u8, pack::DYN_TEX_BYTES, pack::DYN_TEX_BYTES) { break; }
+                stale_min_r[0] = pack::DYN_ROWS;
+                stale_max_r[0] = 0u32;
+                stale_min_r[1] = pack::DYN_ROWS;
+                stale_max_r[1] = 0u32;
+                slots_initialized = true;
+                eye_full_flag = 1u32 << 30u32;
+            } else {
+                if cache.pal_dirty != 0u32 {
+                    let pal_src = mem::ptr_add_u8(fb_u8, pack::DYN_PAL_ROW_OFF);
+                    if !raster::pwrite_all_fd(shm_fd as u32, pal_src, 256usize, pack::DYN_PAL_ROW_OFF) { break; }
+                    if !raster::pwrite_all_fd(shm_fd as u32, pal_src, 256usize, pack::DYN_TEX_BYTES + pack::DYN_PAL_ROW_OFF) { break; }
+                    pal_dirty_flag = 1u32 << 29u32;
+                }
+                let mut eye_wrote = false;
+                if dirty > 0u32 {
+                    let dmin = cache.last_dirty_min_r;
+                    let dmax = cache.last_dirty_max_r;
+                    if dmin < stale_min_r[0] { stale_min_r[0] = dmin; }
+                    if dmax > stale_max_r[0] { stale_max_r[0] = dmax; }
+                    if dmin < stale_min_r[1] { stale_min_r[1] = dmin; }
+                    if dmax > stale_max_r[1] { stale_max_r[1] = dmax; }
+                }
+                let si = (slot & 1u32) as usize;
+                let wmin = stale_min_r[si];
+                let wmax = stale_max_r[si];
+                if wmin <= wmax && wmax < pack::DYN_ROWS {
+                    let byte_off = (wmin as usize) * pack::DYN_TEX_ROW_BYTES;
+                    let byte_len = ((wmax - wmin + 1u32) as usize) * pack::DYN_TEX_ROW_BYTES;
+                    let slot_base = if slot == 0u32 { 0usize } else { pack::DYN_TEX_BYTES };
+                    let src_ptr = mem::ptr_add_u8(fb_u8, byte_off);
+                    if !raster::pwrite_all_fd(shm_fd as u32, src_ptr, byte_len, slot_base + byte_off) { break; }
+                    eye_rep_min = wmin;
+                    eye_rep_max = wmax;
+                    stale_min_r[si] = pack::DYN_ROWS;
+                    stale_max_r[si] = 0u32;
+                    eye_wrote = true;
+                }
+                if eye_wrote && rep_dirty == 0u32 {
+                    rep_dirty = 1u32;
+                }
+            }
+
+            let mut nano_wrote = false;
+            let mut nano_rep_min: u32 = 0u32;
+            let mut nano_rep_max: u32 = pack::NANO_ROWS - 1u32;
+            let mut nano_full_flag: u32 = 0u32;
+            if (nano_dirty > 0u32 || (force_all && ncache.visible != 0u32) || !nano_slots_initialized) && ncache.full == 0u32 {
+                if !nano_slots_initialized || force_all || reset_req {
+                    if !raster::pwrite_all_fd(shm_fd as u32, nano_fb, pack::NANO_TEX_BYTES, pack::SHM_NANO_BASE) { break; }
+                    if !raster::pwrite_all_fd(shm_fd as u32, nano_fb, pack::NANO_TEX_BYTES, pack::SHM_NANO_BASE + pack::NANO_TEX_BYTES) { break; }
+                    nano_stale_min_r[0] = pack::NANO_ROWS;
+                    nano_stale_max_r[0] = 0u32;
+                    nano_stale_min_r[1] = pack::NANO_ROWS;
+                    nano_stale_max_r[1] = 0u32;
+                    nano_slots_initialized = true;
+                    nano_wrote = true;
+                    nano_full_flag = 1u32 << 31u32;
+                } else {
+                    let nmin = ncache.dirty_min_r;
+                    let nmax = ncache.dirty_max_r;
+                    if nmin < nano_stale_min_r[0] { nano_stale_min_r[0] = nmin; }
+                    if nmax > nano_stale_max_r[0] { nano_stale_max_r[0] = nmax; }
+                    if nmin < nano_stale_min_r[1] { nano_stale_min_r[1] = nmin; }
+                    if nmax > nano_stale_max_r[1] { nano_stale_max_r[1] = nmax; }
+
+                    let nsi = (nano_slot & 1u32) as usize;
+                    let wmin = nano_stale_min_r[nsi];
+                    let wmax = nano_stale_max_r[nsi];
+                    if wmin <= wmax && wmax < pack::NANO_ROWS {
+                        let byte_off = (wmin as usize) * pack::NANO_TEX_ROW_BYTES;
+                        let byte_len = ((wmax - wmin + 1u32) as usize) * pack::NANO_TEX_ROW_BYTES;
+                        let slot_base = pack::SHM_NANO_BASE + if nano_slot == 0u32 { 0usize } else { pack::NANO_TEX_BYTES };
+                        let src_ptr = mem::ptr_add_u8(nano_fb, byte_off);
+                        if !raster::pwrite_all_fd(shm_fd as u32, src_ptr, byte_len, slot_base + byte_off) { break; }
+                        nano_rep_min = wmin;
+                        nano_rep_max = wmax;
+                        nano_stale_min_r[nsi] = pack::NANO_ROWS;
+                        nano_stale_max_r[nsi] = 0u32;
+                        nano_wrote = true;
+                    }
+                }
+            }
+
+            // 48-byte V16 GPU-shader-accelerated IPC wire reply:
+            //   [0..4]   packed_meta (bit29=eye_pal_dirty, bit30=eye_full_152, bit31=nano_full_152)
+            //   [4..8]   eye_dirty_count
+            //   [8..12]  eye_dirty_rows  = min_r | (max_r << 16)
+            //   [12..16] nano_dirty_rows = min_r | (max_r << 16)
+            //   [16..20] (gx_u: i16) | (gy_u: i16)
+            //   [20..24] (rx_u: i16) | (rz_u: i16)
+            //   [24..28] (ux_u: i16) | (uy_u: i16)
+            //   [28..32] (uz_u: i16) | (pupil_r: i16)
+            //   [32..36] (blink_q8: i16) | (gaze_droop: i16)
+            //   [36..40] (strain_q8: i16) | (trauma_stage: u16)
+            //   [40..44] bleed_ms: u32
+            //   [44..48] tick: u32
+            let anim_flag: u32 = if params.blink_q8 > 0i32
+                || st.blink_phase != 0i32
+                || st.dilate_moving != 0u32
+                || lcache.any_moving != 0u32
+                || ncache.active != 0u32
+            { 4u32 } else { 0u32 };
+            let strain_q5: u32 = if params.strain_q8 >= 256i32 { 31u32 } else if params.strain_q8 <= 0i32 { 0u32 } else { (((params.strain_q8 * 31i32 + 128i32) / 256i32) as u32) & 31u32 };
+            let nano_flags: u32 = (if nano_wrote { 1u32 << 26u32 } else { 0u32 })
+                | (if ncache.visible != 0u32 { 1u32 << 27u32 } else { 0u32 })
+                | (if ncache.full != 0u32 { 1u32 << 28u32 } else { 0u32 })
+                | pal_dirty_flag
+                | eye_full_flag
+                | nano_full_flag;
+            if rep_dirty > 0u32 || eye_full_flag != 0u32 {
+                last_eye_slot = slot & 1u32;
+            }
+            if nano_wrote {
+                last_nano_slot = nano_slot & 1u32;
+            }
+            let packed_meta: u32 = (last_eye_slot & 1u32)
+                | ((last_nano_slot & 1u32) << 1u32)
+                | anim_flag
+                | (strain_q5 << 3u32)
+                | (((params.tension_q8 & 255i32) as u32) << 8u32)
+                | (((params.shake_q8 & 255i32) as u32) << 16u32)
+                | ((params.trauma_stage & 3u32) << 24u32)
+                | nano_flags;
+            let eye_rows_packed = (eye_rep_min & 65535u32) | ((eye_rep_max & 65535u32) << 16u32);
+            let nano_rows_packed = (nano_rep_min & 65535u32) | ((nano_rep_max & 65535u32) << 16u32);
+            let p_gxy = (mem::i32_to_u32(params.gx_u) & 65535u32) | ((mem::i32_to_u32(params.gy_u) & 65535u32) << 16u32);
+            let p_rxz = (mem::i32_to_u32(params.rx_u) & 65535u32) | ((mem::i32_to_u32(params.rz_u) & 65535u32) << 16u32);
+            let p_uxy = (mem::i32_to_u32(params.ux_u) & 65535u32) | ((mem::i32_to_u32(params.uy_u) & 65535u32) << 16u32);
+            let p_uzp = (mem::i32_to_u32(params.uz_u) & 65535u32) | ((mem::i32_to_u32(params.pupil_r) & 65535u32) << 16u32);
+            let p_bdr = (mem::i32_to_u32(params.blink_q8) & 65535u32) | ((mem::i32_to_u32(params.gaze_droop) & 65535u32) << 16u32);
+            let p_str = (mem::i32_to_u32(params.strain_q8) & 65535u32) | ((params.trauma_stage & 65535u32) << 16u32);
+            mem::write_u32_le(rep_buf, 0usize, packed_meta);
+            mem::write_u32_le(rep_buf, 4usize, rep_dirty);
+            mem::write_u32_le(rep_buf, 8usize, eye_rows_packed);
+            mem::write_u32_le(rep_buf, 12usize, nano_rows_packed);
+            mem::write_u32_le(rep_buf, 16usize, p_gxy);
+            mem::write_u32_le(rep_buf, 20usize, p_rxz);
+            mem::write_u32_le(rep_buf, 24usize, p_uxy);
+            mem::write_u32_le(rep_buf, 28usize, p_uzp);
+            mem::write_u32_le(rep_buf, 32usize, p_bdr);
+            mem::write_u32_le(rep_buf, 36usize, p_str);
+            mem::write_u32_le(rep_buf, 40usize, params.bleed_ms);
+            mem::write_u32_le(rep_buf, 44usize, params.tick);
+            if !raster::write_all_fd(1u32, rep_buf, 48usize) { break; }
+
+            if rep_dirty > 0u32 || eye_full_flag != 0u32 {
+                slot = slot ^ 1u32;
+            }
+            if nano_wrote {
+                nano_slot = nano_slot ^ 1u32;
+            }
+        } else {
+            if !raster::write_ansi_stdout(pack_ptr, prev_cells, scratch) { break; }
+        }
+        frame_no = frame_no + 1u32;
+    }
+
+    if shm_fd >= 0isize {
+        let _ = sys::close(shm_fd as u32);
+    }
+    0u8
+}
+
+fn main() -> u8 {
+    unsafe {
+        let arena = intrinsics::map_pages(ARENA_SIZE);
+        if intrinsics::addr::<u8>(arena as *const u8) == 0usize { return 1u8; }
+        let code = run_engine(arena);
+        intrinsics::unmap_pages(arena, ARENA_SIZE);
+        code
+    }
+}

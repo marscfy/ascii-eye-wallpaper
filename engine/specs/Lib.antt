@@ -1,0 +1,37 @@
+-- Formal AnTT specifications for the ASCII Eye Live Wallpaper Rattle engine (V4).
+-- 240x90 fine-ASCII grid, 32-color palette, 4x4 Bayer matrix, octant angle buckets,
+-- and cursor proximity distortion radius bounds.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, cond, ltb, leb, max, min, pos, ℕ, ℤ, ◌+◌, ◌-◌, ◌*◌, ◌<◌, ◌≤◌, ◌<ℤ◌, ◌≤ℤ◌, ◌≡◌
+
+abbrev pub COLS : ℕ
+COLS = 240
+
+abbrev pub ROWS : ℕ
+ROWS = 90
+
+abbrev pub PALETTE_LEN : ℕ
+PALETTE_LEN = 32
+
+abbrev pub DISTORT_RADIUS_SQ : ℕ
+DISTORT_RADIUS_SQ = 2900
+
+abbrev pub clamp_nat : ℕ → ℕ → ℕ → ℕ
+clamp_nat x lo hi = cond (ltb x lo) lo (cond (ltb hi x) hi x)
+
+abbrev pub InGrid : ℕ → ℕ → Type 0
+InGrid r c = (r < ROWS) × (c < COLS)
+
+abbrev pub ValidPalette : ℕ → Type 0
+ValidPalette idx = idx < PALETTE_LEN
+
+abbrev pub ValidBayer : ℕ → Type 0
+ValidBayer v = v < 16
+
+abbrev pub ValidAngle : ℕ → Type 0
+ValidAngle a = a < 64
+
+abbrev pub ValidCell : ℕ → Type 0
+ValidCell packed = (packed % 128 < 128) × ((packed / 256) % 32 < PALETTE_LEN)
