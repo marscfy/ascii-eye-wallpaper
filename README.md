@@ -4,7 +4,18 @@ A lightweight, 60 FPS interactive 3D micro-ASCII eye live wallpaper for **Linux*
 
 Powered by a zero-libc native engine written in [Anthropic's Rattle](https://github.com/anthropics/rattle) (`core_rt/` + `engine/`) with single-pass GPU fragment shaders for Linux, plus a 1:1 WebGL2 port (`web/`) using the exact same pre-baked binary asset pack (`eye_pack.bin`) and GLSL shaders for Windows and cross-desktop setups.
 
-![ASCII Eye Live Wallpaper Preview](web/preview.png)
+<p align="center">
+  <img src="media/demo_tracking.gif" alt="3D Cursor Tracking, Spring Eyelashes & Proximity Pupil Dilation" width="720" />
+  <br />
+  <sub><em>3D spherical cursor tracking, gyro-style parallax, 64 interactive spring eyelashes, and biological proximity pupil dilation.</em></sub>
+</p>
+
+## Interactive Stages
+
+| Click Strain & Border-Inward Nanobot Swarm | Bleeding Collapse → Bloodshot Crimson Mode |
+| :---: | :---: |
+| ![Click Strain & Nanobots](media/demo_nanobots.gif) | ![Stage 2 Bleeding to Stage 3 Crimson](media/demo_trauma.gif) |
+| Clicking the eye triggers blinks, impact shake, creeping red sclera veins, and unleashes 68 autonomous nanobots crawling inward from the borders. | Repeated clicks clamp the sculpted 3D lid shut while 9 arterial blood rivulets pour down, before opening into a bloodshot crimson state. |
 
 ## Features
 
@@ -142,6 +153,7 @@ gnome-extensions uninstall ascii-eye-wallpaper@rattle
 │   └── assets/                               # Pre-rendered micro-ASCII background & binary layers
 ├── windows/
 │   └── install_windows.ps1                   # Windows packaging & Lively Wallpaper setup script
+├── media/                                    # Animated README showcase GIFs
 ├── assets/                                   # Pre-baked eye_pack.bin & Rattle-rendered PNG layers
 └── tools/
     ├── build_rattle.sh                       # Compiles core_rt + engine -> build/ascii-eye-rattle
