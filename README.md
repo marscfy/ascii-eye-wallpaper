@@ -2,6 +2,8 @@
 
 An interactive ASCII eye live wallpaper for Linux and Windows. Built in [Rattle](https://github.com/anthropics/rattle) for Linux, with a WebGL2 version in `web/` for Windows and other desktops.
 
+**[Try the live browser demo](https://marscfy.github.io/ascii-eye-wallpaper/)** (move your mouse, brush the lashes, click the eye, press `R` to reset).
+
 <p align="center">
   <img src="media/demo_tracking.gif" alt="Cursor tracking, eyelashes, and pupil dilation" width="700" />
 </p>
@@ -28,17 +30,9 @@ You do not need to compile anything on Windows. Everything runs offline from the
    ```powershell
    winget install --id rocksdanister.LivelyWallpaper -e
    ```
-2. Clone or download this repo:
-   ```powershell
-   git clone https://github.com/marscfy/ascii-eye-wallpaper.git
-   cd ascii-eye-wallpaper
-   ```
-3. Run the setup script:
-   ```powershell
-   powershell -ExecutionPolicy Bypass -File .\windows\install_windows.ps1
-   ```
-   Or open Lively Wallpaper, click `+`, and select `web\index.html` (or drag `build\ascii-eye-wallpaper-windows.zip` into the window).
-4. Turn on mouse input in Lively's wallpaper settings if you want desktop clicks to trigger the eye effects.
+2. Download `ascii-eye-wallpaper-windows.zip` from the [latest release](https://github.com/marscfy/ascii-eye-wallpaper/releases/latest) and drag it straight into Lively Wallpaper.
+   - Or clone the repo and run `powershell -ExecutionPolicy Bypass -File .\windows\install_windows.ps1` (or pick `web\index.html` manually in Lively).
+3. Turn on mouse input in Lively's wallpaper settings if you want desktop clicks to trigger the eye effects.
 
 ### Wallpaper Engine
 
