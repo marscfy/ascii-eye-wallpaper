@@ -12,6 +12,11 @@
     "value": true,
     "text": "Interactive Click Trauma & Nanobots"
   },
+  "lowPower": {
+    "type": "checkbox",
+    "value": false,
+    "text": "Low Power Mode (30 FPS)"
+  },
   "startStage": {
     "type": "dropdown",
     "value": 0,

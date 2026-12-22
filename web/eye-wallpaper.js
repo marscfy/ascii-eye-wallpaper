@@ -2129,6 +2129,7 @@
         const cfg = {
             parallaxStrength: 0.65,
             clickTrauma: true,
+            lowPower: false,
         };
 
         // Preload static PNG layers (zero WebGL CORS taint even on file://!)
@@ -2416,6 +2417,7 @@
         window.livelyPropertyListener = (name, val) => {
             if (name === "parallax") cfg.parallaxStrength = clamp01(Number(val) / 100.0);
             else if (name === "clickTrauma") cfg.clickTrauma = Boolean(val);
+            else if (name === "lowPower") cfg.lowPower = Boolean(val);
             else if (name === "startStage") setVisualMode(Number(val) === 1);
             else if (name === "resetEye") setVisualMode(false);
         };
@@ -2425,19 +2427,36 @@
             applyUserProperties(props) {
                 if (props.parallax) cfg.parallaxStrength = clamp01(Number(props.parallax.value) / 100.0);
                 if (props.clicktrauma) cfg.clickTrauma = Boolean(props.clicktrauma.value);
+                if (props.lowpower) cfg.lowPower = Boolean(props.lowpower.value);
                 if (props.startstage) setVisualMode(props.startstage.value === "glitch");
             },
         };
 
         const startPerf = performance.now();
+        const lowPowerFrameMs = 1000 / 30;
+        let nextLowPowerFrame = null;
         let lastPerf = startPerf;
         let frameCount = 0;
 
         function renderFrame(nowPerf) {
             if (document.hidden) {
                 lastPerf = nowPerf;
+                nextLowPowerFrame = null;
                 requestAnimationFrame(renderFrame);
                 return;
+            }
+            if (cfg.lowPower) {
+                // Keep the 30 Hz cadence across display refreshes without replaying missed frames.
+                if (nextLowPowerFrame !== null && nowPerf + 0.1 < nextLowPowerFrame) {
+                    requestAnimationFrame(renderFrame);
+                    return;
+                }
+                if (nextLowPowerFrame === null || nowPerf - nextLowPowerFrame >= lowPowerFrameMs) {
+                    nextLowPowerFrame = nowPerf;
+                }
+                nextLowPowerFrame += lowPowerFrameMs;
+            } else {
+                nextLowPowerFrame = null;
             }
             const dt = Math.min(0.05, Math.max(0.004, (nowPerf - lastPerf) / 1000.0));
             lastPerf = nowPerf;
