@@ -80,3 +80,7 @@ If you built the native engine above, you can also test it in a window (`./tools
 ## License
 
 MIT. See [LICENSE](LICENSE).
+
+---
+
+<sub>AI tools were used to assist in making this project.</sub>
