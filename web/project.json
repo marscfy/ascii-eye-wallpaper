@@ -29,6 +29,12 @@
           { "label": "Calm White (Interactive)", "value": "calm" },
           { "label": "Full Glitch (Bloody Eye)", "value": "glitch" }
         ]
+      },
+      "lowpower": {
+        "order": 4,
+        "text": "Low Power Mode (30 FPS)",
+        "type": "bool",
+        "value": false
       }
     }
   }
